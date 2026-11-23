@@ -19,7 +19,7 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 import folium
 from folium.plugins import Draw
 from streamlit_folium import st_folium
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 import threading
 
 # ============================================
@@ -279,6 +279,15 @@ def get_http_session(retries=3, backoff_factor=0.5, timeout=15):
 
 # Default timeout for API calls (increased from 10)
 DEFAULT_TIMEOUT = 20
+
+# SNOTEL's server (wcc.sc.egov.usda.gov) sometimes stops answering. With the default
+# 20 s wait and 3 retries one dead server held the whole page for about 85 s, so it
+# gets one short try.
+SNOTEL_TIMEOUT = 5
+
+# The longest the page waits for all sources together. A source that has not
+# answered by then is left out and marked as not responding.
+FETCH_DEADLINE = 15
 
 # ============================================
 # FEATURE DEFINITIONS - 38 SATELLITE-DERIVABLE FEATURES
@@ -1334,8 +1343,8 @@ def fetch_snotel_data(lat, lon):
             'returnReservoirMetadata': 'false'
         }
         
-        session = get_http_session()
-        response = session.get(station_url, params=params, timeout=DEFAULT_TIMEOUT)
+        session = get_http_session(retries=0)
+        response = session.get(station_url, params=params, timeout=SNOTEL_TIMEOUT)
         
         if response.status_code == 200:
             stations = response.json()
@@ -1377,7 +1386,7 @@ def fetch_snotel_data(lat, lon):
                             'duration': 'DAILY'
                         }
                         
-                        data_response = session.get(data_url, params=data_params, timeout=DEFAULT_TIMEOUT)
+                        data_response = session.get(data_url, params=data_params, timeout=SNOTEL_TIMEOUT)
                         
                         if data_response.status_code == 200:
                             station_data = data_response.json()
@@ -2675,15 +2684,18 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
     
     # Use ThreadPoolExecutor for parallel fetching
     # Limit to 8 workers to avoid overwhelming APIs
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    # Not a `with` block: leaving one waits for every thread, which is how a single
+    # dead server used to hold the page. The pool is shut down without waiting below.
+    executor = ThreadPoolExecutor(max_workers=8)
+    try:
         # Submit all fetch tasks
         future_to_source = {
             executor.submit(fetch_source, source): source[0]
             for source in sources
         }
         
-        # Process results as they complete
-        for future in as_completed(future_to_source):
+        # Process results as they complete, up to FETCH_DEADLINE seconds in all
+        for future in as_completed(future_to_source, timeout=FETCH_DEADLINE):
             source_name = future_to_source[future]
             completed_count += 1
             
@@ -2708,6 +2720,25 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
                 with results_lock:
                     results['sources'][source_name] = {'error': str(e), 'available': False}
                     results['data_quality'][source_name] = 'failed'
+    except FuturesTimeout:
+        # Whatever has not answered yet is left out so the page can carry on
+        with results_lock:
+            for future, source_name in future_to_source.items():
+                if source_name not in results['data_quality']:
+                    future.cancel()
+                    results['sources'][source_name] = {
+                        'error': f'No answer within {FETCH_DEADLINE} seconds', 'available': False
+                    }
+                    results['data_quality'][source_name] = 'failed'
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    
+    # Sources that were asked but gave an error or no answer (not the ones that
+    # simply have no data for this place)
+    results['not_responding'] = [
+        name for name, _ in sources
+        if isinstance(results['sources'].get(name), dict) and results['sources'][name].get('error')
+    ]
     
     # Summary of data quality
     success_count = sum(1 for v in results['data_quality'].values() if v == 'success')
@@ -7753,6 +7784,13 @@ else:
         
         confidence_label = "High" if results['model_confidence'] >= 0.7 else "Medium" if results['model_confidence'] >= 0.4 else "Low"
         st.caption(f"{results['risk_message']} · Model confidence: {confidence_label}")
+        
+        # Say so when a data provider did not answer, so the estimate is not read as complete
+        _missing = (st.session_state.satellite_raw or {}).get('not_responding') or []
+        if _missing:
+            _names = ", ".join(_missing[:3]) + (f" and {len(_missing) - 3} more" if len(_missing) > 3 else "")
+            _it = "it" if len(_missing) == 1 else "them"
+            st.caption(f"Note: {_names} did not respond, so this estimate was made without {_it}.")
         
         # Quick recommendations based on risk
         prob = results['avalanche_probability']
