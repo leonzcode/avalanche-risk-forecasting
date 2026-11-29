@@ -29,14 +29,6 @@ Design choices that matter for a safety application:
   APIs to build the feature vector for a chosen location (OpenStreetMap Nominatim for
   place names, Open-Meteo for current conditions and elevation).
 
-## Results
-
-| Metric | Value |
-|---|---|
-| Recall (avalanche class) | **95.9%** |
-| Accuracy | **97.4%** |
-| Model | Physics-informed NN (TensorFlow) |
-
 ## Repository layout
 
 ```
