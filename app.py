@@ -401,7 +401,7 @@ def get_reverse_geocode(lat, lon):
             data = response.json()
             address = data.get('address', {})
             return {
-                'city': address.get('city') or address.get('town') or address.get('village') or address.get('municipality') or 'Unknown',
+                'city': address.get('city') or address.get('town') or address.get('village') or address.get('municipality') or address.get('hamlet') or address.get('locality') or address.get('peak') or address.get('natural') or address.get('leisure') or address.get('tourism') or address.get('county') or 'Unknown',
                 'region': address.get('state') or address.get('province') or address.get('region') or 'Unknown',
                 'country': address.get('country', 'Unknown'),
                 'display_name': data.get('display_name', '')
