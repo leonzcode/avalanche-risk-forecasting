@@ -2900,11 +2900,11 @@ def process_satellite_data(satellite_data, elevation=1500):
         # Fallback to ERA5 or Open-Meteo
         if era5.get('available') and era5.get('daily_radiation'):
             daily_rad = era5['daily_radiation']
-            inputs['ISWR_daily'] = daily_rad[-1] / 24 if daily_rad and daily_rad[-1] else 100
+            inputs['ISWR_daily'] = daily_rad[-1] * 1e6 / 86400 if daily_rad and daily_rad[-1] else 100
             data_sources_used.append(('ISWR_daily', 'ERA5'))
         elif weather and 'daily' in weather:
             daily_rad = weather['daily'].get('shortwave_radiation_sum', [0])[-1]
-            inputs['ISWR_daily'] = daily_rad / 24 if daily_rad else 100
+            inputs['ISWR_daily'] = daily_rad * 1e6 / 86400 if daily_rad else 100
             data_sources_used.append(('ISWR_daily', 'Open-Meteo'))
         else:
             inputs['ISWR_daily'] = 100
@@ -3022,9 +3022,9 @@ def process_satellite_data(satellite_data, elevation=1500):
     
     # Priority 8: Open-Meteo
     if snow_depth is None and weather and 'current' in weather:
-        snow_depth = (weather['current'].get('snow_depth', 0) or 0) / 100  # cm to m
+        snow_depth = weather['current'].get('snow_depth', 0) or 0  # already in metres
         if weather.get('hourly', {}).get('snow_depth'):
-            snow_depth_history = [x/100 if x else 0 for x in weather['hourly']['snow_depth']]
+            snow_depth_history = [x or 0 for x in weather['hourly']['snow_depth']]
         snow_depth_source = 'Open-Meteo'
     
     inputs['max_height'] = snow_depth if snow_depth is not None else 0
@@ -3052,11 +3052,11 @@ def process_satellite_data(satellite_data, elevation=1500):
         data_sources_used.append(('SWE_daily', swe_source))
     elif era5.get('available') and era5.get('daily_snowfall'):
         daily_snow = era5['daily_snowfall'][-1] if era5['daily_snowfall'] else 0
-        inputs['SWE_daily'] = (daily_snow or 0) * 10  # Rough SWE estimate (10:1 ratio)
+        inputs['SWE_daily'] = inputs['max_height'] * 300  # Whole snowpack, about 300 kg/m³ as in the training data
         data_sources_used.append(('SWE_daily', 'ERA5 (estimated)'))
     elif weather and 'daily' in weather:
         daily_snow = weather['daily'].get('snowfall_sum', [0])[-1] or 0
-        inputs['SWE_daily'] = daily_snow * 10
+        inputs['SWE_daily'] = inputs['max_height'] * 300
         data_sources_used.append(('SWE_daily', 'Open-Meteo (estimated)'))
     else:
         inputs['SWE_daily'] = 0
@@ -3159,7 +3159,7 @@ def process_satellite_data(satellite_data, elevation=1500):
         tss_value = calculate_snow_surface_temperature(
             inputs['TA'], 
             inputs['ILWR'],
-            inputs.get('OLWR', 300),
+            inputs.get('OLWR'),
             wind_speed
         )
         tss_source = 'Calculated (Energy Balance)'
@@ -10131,12 +10131,15 @@ if analysis_mode == "📍 Single Point":
                 
                 # Create input data using the model's expected features
                 input_values = []
+                # The app works in metres of snow and mm of rain a day, the network learned cm and mm an hour
+                model_units = {'max_height': 100, 'max_height_1_diff': 100, 'max_height_2_diff': 100, 'max_height_3_diff': 100,
+                               'MS_Rain_daily': 1 / 24}
                 for f in feature_names:
                     val = st.session_state.inputs.get(f)
                     if val is None or (isinstance(val, float) and np.isnan(val)):
                         input_values.append(np.nan)
                     else:
-                        input_values.append(val)
+                        input_values.append(val * model_units.get(f, 1))
                 
                 input_data = pd.DataFrame([input_values], columns=feature_names)
                 
