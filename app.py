@@ -10,15 +10,17 @@ from datetime import datetime, timedelta
 import os
 import json
 import math
+import re
 from pathlib import Path
 
-# Model artifacts and training data live beside this app in the standalone repo.
+# Model files are in models/ beside this app
 MODELS_DIR = Path(__file__).resolve().parent / "models"
-DATA_DIR = Path(__file__).resolve().parent / "data"
 
 import folium
+import jinja2
 from folium.plugins import Draw
 from streamlit_folium import st_folium
+import satmodel
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 import threading
 
@@ -34,109 +36,12 @@ except ImportError:
     TF_AVAILABLE = False
 
 # ============================================
-# KNN IMPUTER FROM TRAINING DATASETS
-# ============================================
-# Loads 4 training datasets from GitHub and creates a KNN imputer
-# to fill in missing features based on similar samples
-
-from sklearn.impute import KNNImputer
-from sklearn.preprocessing import StandardScaler
-
-# The 4 training datasets ship with this repo under data/. They feed the KNN
-# imputer that fills in missing satellite features at inference time.
-DATASET_FILES = {
-    'dataset1': DATA_DIR / 'dataset1.csv',
-    'dataset2': DATA_DIR / 'dataset2.csv',
-    'dataset3': DATA_DIR / 'dataset3_nowcast.csv',
-    'dataset4': DATA_DIR / 'dataset3_forecast.csv',
-}
-
-@st.cache_resource(ttl=3600*24)  # Cache for 24 hours
-def load_training_datasets():
-    """Load the 4 training datasets bundled in data/."""
-    datasets = []
-    for name, path in DATASET_FILES.items():
-        try:
-            df = pd.read_csv(path)
-            datasets.append(df)
-            print(f"✅ Loaded {name}: {len(df)} samples")
-        except Exception as e:
-            print(f"⚠️ Failed to load {name}: {e}")
-    
-    if datasets:
-        combined = pd.concat(datasets, ignore_index=True)
-        print(f"📊 Total training samples: {len(combined)}")
-        return combined
-    return None
-
-@st.cache_resource(ttl=3600*24)  # Cache for 24 hours
-def create_knn_imputer_from_datasets(feature_names):
-    """
-    Create a KNN imputer trained on the 4 training datasets.
-    This allows filling in missing satellite data based on similar
-    conditions in the training data.
-    """
-    training_data = load_training_datasets()
-    
-    if training_data is None:
-        return None, None
-    
-    # Get only the features we need
-    available_features = [f for f in feature_names if f in training_data.columns]
-    
-    if len(available_features) < len(feature_names) * 0.5:
-        print(f"⚠️ Only {len(available_features)}/{len(feature_names)} features available in training data")
-    
-    # Extract features and handle profile_time conversion
-    X_train = training_data[available_features].copy()
-    
-    # Convert profile_time if it's in time format
-    if 'profile_time' in X_train.columns:
-        if X_train['profile_time'].dtype == 'object':
-            # Convert "HH:MM:SS" to hour integer
-            X_train['profile_time'] = pd.to_datetime(
-                X_train['profile_time'], format='%H:%M:%S', errors='coerce'
-            ).dt.hour
-    
-    # Convert to numeric and handle any remaining non-numeric values
-    X_train = X_train.apply(pd.to_numeric, errors='coerce')
-    
-    # First pass: Simple imputation for initial scaling
-    simple_imputer = SimpleImputer(strategy='mean')
-    X_imputed = pd.DataFrame(
-        simple_imputer.fit_transform(X_train),
-        columns=available_features
-    )
-    
-    # Scale the data
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X_imputed)
-    
-    # Create and fit KNN imputer on scaled data
-    knn_imputer = KNNImputer(n_neighbors=5, weights='distance')
-    knn_imputer.fit(X_scaled)
-    
-    print(f"✅ KNN Imputer created with {len(available_features)} features from {len(X_train)} samples")
-    
-    return knn_imputer, scaler, available_features
-
-# Simple imputer for fallback
-from sklearn.impute import SimpleImputer
-
-
-# ============================================
 # PHYSICS-ENHANCED FLEXIBLE STUDENT MODEL
 # ============================================
 
 if TF_AVAILABLE:
     class OptimizedSafetyPINN(keras.Model):
-        """
-        Physics-Informed Neural Network optimized for SAFETY.
-        Goal: Catch ALL avalanches (maximize recall) with minimal false alarms.
-        
-        Uses ILWR and OLWR directly from the dataset for energy balance.
-        Supports flexible input with KNN imputation for missing features.
-        """
+        """Physics-Informed Neural Network optimized for SAFETY."""
         def __init__(self, phys_idx, input_dim, focal_alpha=0.90, focal_gamma=3.0,
                      f2_weight=2.5, recall_weight=1.0, dropout_rate=0.25,
                      clip_norm=1.0, beta=2.5, phys_warmup_epochs=10,
@@ -280,20 +185,17 @@ def get_http_session(retries=3, backoff_factor=0.5, timeout=15):
 # Default timeout for API calls (increased from 10)
 DEFAULT_TIMEOUT = 20
 
-# SNOTEL's server (wcc.sc.egov.usda.gov) sometimes stops answering. With the default
-# 20 s wait and 3 retries one dead server held the whole page for about 85 s, so it
-# gets one short try.
+# SNOTEL's server sometimes stops answering, so it gets one short try.
 SNOTEL_TIMEOUT = 5
 
-# The longest the page waits for all sources together. A source that has not
-# answered by then is left out and marked as not responding.
+# Longest wait for all sources. Late ones are left out.
 FETCH_DEADLINE = 15
 
 # ============================================
 # FEATURE DEFINITIONS - 38 SATELLITE-DERIVABLE FEATURES
 # ============================================
 features_for_input = [
-    # === TEMPERATURE (from ERA5, SNOTEL, MesoWest, VIIRS LST) ===
+    # === TEMPERATURE ===
     'TA',              # Air temperature
     'TA_daily',        # Daily average temperature
     'TSS_mod',         # Snow surface temp (VIIRS LST direct or calculated)
@@ -309,7 +211,7 @@ features_for_input = [
     'OLWR_daily',      # Daily outgoing longwave
     'Qw_daily',        # Absorbed shortwave (ISWR × (1-albedo))
     
-    # === HEAT FLUXES (calculated from bulk aerodynamic formulas) ===
+    # === HEAT FLUXES ===
     'Qs',              # Sensible heat flux
     'Ql',              # Latent heat flux
     'Ql_daily',        # Daily latent heat flux
@@ -324,7 +226,7 @@ features_for_input = [
     # === PRECIPITATION (from GPM satellite, ERA5) ===
     'MS_Rain_daily',   # Daily rainfall
     
-    # === LIQUID WATER CONTENT (calculated + Sentinel-1 SAR wet snow) ===
+    # === LIQUID WATER CONTENT ===
     'water',           # Total LWC in snowpack
     'water_1_diff',    # 1-day LWC change
     'water_2_diff',    # 2-day LWC change
@@ -335,14 +237,14 @@ features_for_input = [
     'mean_lwc_2_diff', # 2-day change in mean LWC
     'mean_lwc_3_diff', # 3-day change in mean LWC
     
-    # === WETNESS DISTRIBUTION (calculated from temp/radiation model) ===
+    # === WETNESS DISTRIBUTION ===
     'prop_up',         # Wet fraction in top 15cm
     'prop_wet_2_diff', # 2-day change in wet fraction
     'sum_up',          # Water content in top layer
     'lowest_2_diff',   # 2-day change in deepest wet layer
     'lowest_3_diff',   # 3-day change in deepest wet layer
     
-    # === STABILITY INDEX (calculated from multi-factor model) ===
+    # === STABILITY INDEX ===
     'S5',              # Skier stability index
     'S5_daily',        # Daily stability change
     
@@ -454,6 +356,72 @@ def create_location_from_coords(lat, lon):
         'source': 'GPS/Browser Geolocation'
     }
 
+def format_coords(lat, lon, decimals=5):
+    """Coordinates as '37.63061° N, 119.03258° W' (5 decimals is about 1 m)."""
+    if lat is None or lon is None:
+        return "unknown position"
+    ns = 'N' if lat >= 0 else 'S'
+    ew = 'E' if lon >= 0 else 'W'
+    return f"{abs(lat):.{decimals}f}° {ns}, {abs(lon):.{decimals}f}° {ew}"
+
+
+def wrap_longitude(lon):
+    """Bring a longitude from a repeated copy of the world map back into -180..180."""
+    return ((lon + 180.0) % 360.0) - 180.0
+
+
+class DraggablePin(folium.MacroElement):
+    """Added to a draggable folium.Marker: its tooltip shows the coordinates while it is dragged, and"""
+    _template = jinja2.Template("""
+        {% macro script(this, kwargs) %}
+        (function () {
+            var pin = {{ this._parent.get_name() }};
+            var leafletMap = (typeof map_div !== 'undefined') ? map_div : window.map;
+            function label(ll) {
+                var lat = ll.lat, lng = ((ll.lng + 180) % 360 + 360) % 360 - 180;
+                return 'Selected point: ' + Math.abs(lat).toFixed(5) + '\\u00b0 ' + (lat >= 0 ? 'N' : 'S') + ', '
+                    + Math.abs(lng).toFixed(5) + '\\u00b0 ' + (lng >= 0 ? 'E' : 'W');
+            }
+            pin.on('drag', function () {
+                if (pin.getTooltip()) { pin.setTooltipContent(label(pin.getLatLng())); pin.openTooltip(); }
+            });
+            pin.on('dragend', function () {
+                if (leafletMap) leafletMap.fire('click', { latlng: pin.getLatLng() });
+            });
+        })();
+        {% endmacro %}
+    """)
+
+    def __init__(self):
+        super().__init__()
+        self._name = 'DraggablePin'
+
+
+_COORD_NUM = r'([+-]?\d{1,3}(?:\.\d+)?)\s*°?'
+_COORD_RE = re.compile(
+    rf'^\s*([NS])?\s*{_COORD_NUM}\s*([NS])?(?:\s*[,;/]\s*|\s+)([EW])?\s*{_COORD_NUM}\s*([EW])?\s*$',
+    re.IGNORECASE,
+)
+
+
+def parse_coordinates(text):
+    """Read typed coordinates such as '37.63061, -119.03258' or '37.63061 N 119.03258 W'."""
+    if not text:
+        return None
+    match = _COORD_RE.match(text.strip())
+    if not match:
+        return None
+    ns1, lat_s, ns2, ew1, lon_s, ew2 = match.groups()
+    lat, lon = float(lat_s), float(lon_s)
+    if (ns1 or ns2 or '').upper() == 'S':
+        lat = -abs(lat)
+    if (ew1 or ew2 or '').upper() == 'W':
+        lon = -abs(lon)
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return lat, lon
+
+
 def get_user_location(ip_address=None):
     """Get user's location from IP address (auto-detected or provided)"""
     # If IP provided, try to geolocate it
@@ -558,10 +526,7 @@ def get_ip_address():
 # ============================================
 
 def fetch_nasa_earthdata(lat, lon, date_str=None):
-    """
-    Fetch MODIS and VIIRS data from NASA Earthdata CMR API
-    Products: MODIS Snow Cover, LST, VIIRS Snow
-    """
+    """Fetch MODIS and VIIRS data from NASA Earthdata CMR API"""
     data = {
         'source': 'NASA_Earthdata',
         'products_queried': ['MODIS', 'VIIRS'],
@@ -575,8 +540,7 @@ def fetch_nasa_earthdata(lat, lon, date_str=None):
         date_str = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
     
     try:
-        # NASA CMR (Common Metadata Repository) API for granule search
-        # This gives us metadata about available MODIS/VIIRS products
+        # NASA CMR API: metadata on MODIS/VIIRS products
         cmr_url = "https://cmr.earthdata.nasa.gov/search/granules.json"
         
         # Search for MOD10A1 (MODIS Snow Cover Daily)
@@ -621,10 +585,7 @@ def fetch_nasa_earthdata(lat, lon, date_str=None):
     return data
 
 def fetch_nasa_gibs_imagery(lat, lon, date_str=None):
-    """
-    Fetch actual MODIS data values from NASA GIBS (Global Imagery Browse Services)
-    Using the WMS/WMTS services for snow cover and temperature
-    """
+    """Fetch actual MODIS data values from NASA GIBS (Global Imagery Browse Services)"""
     if date_str is None:
         date_str = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
     
@@ -663,7 +624,7 @@ def fetch_nasa_gibs_imagery(lat, lon, date_str=None):
                 result = response.json()
                 if 'features' in result and result['features']:
                     props = result['features'][0].get('properties', {})
-                    # MODIS snow cover uses values 0-100 for fractional snow cover
+                    # MODIS snow cover: 0-100 is the snow fraction
                     # 200 = missing, 201 = no decision, 250 = clouds
                     snow_val = props.get('GRAY_INDEX', props.get('value'))
                     if snow_val and snow_val <= 100:
@@ -682,17 +643,7 @@ def fetch_nasa_gibs_imagery(lat, lon, date_str=None):
 # ============================================
 
 def fetch_era5_data(lat, lon):
-    """
-    Fetch ERA5 reanalysis data from Open-Meteo's archive API
-    (Free alternative to Copernicus CDS that doesn't require registration)
-    
-    ERA5 provides:
-    - Temperature at 2m
-    - Snow depth
-    - Surface solar/thermal radiation
-    - Heat fluxes
-    - Precipitation
-    """
+    """Fetch ERA5 reanalysis data from Open-Meteo's archive API"""
     end_date = datetime.now().strftime('%Y-%m-%d')
     start_date = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d')
     
@@ -782,10 +733,7 @@ def fetch_era5_data(lat, lon):
     return data
 
 def fetch_era5_land_data(lat, lon):
-    """
-    Fetch ERA5-Land specific snow variables
-    Higher resolution (9km) compared to ERA5 (31km)
-    """
+    """Fetch ERA5-Land specific snow variables"""
     end_date = datetime.now().strftime('%Y-%m-%d')
     start_date = (datetime.now() - timedelta(days=5)).strftime('%Y-%m-%d')
     
@@ -832,10 +780,7 @@ def fetch_era5_land_data(lat, lon):
 # ============================================
 
 def fetch_goes_data(lat, lon):
-    """
-    Fetch GOES-16/17/18 satellite data
-    GOES provides high-frequency (every 10-15 min) radiation and cloud data
-    """
+    """Fetch GOES-16/17/18 satellite data"""
     data = {
         'source': 'GOES',
         'available': False,
@@ -847,9 +792,9 @@ def fetch_goes_data(lat, lon):
     
     try:
         # NOAA GOES data via their API (limited public access)
-        # Alternative: Use Open-Meteo's forecast which incorporates GOES data
+        # Alternative: Open-Meteo's forecast, which includes GOES data
         
-        # For radiation data, we can use CERES (derived from GOES and other satellites)
+        # Radiation could come from CERES
         # via NASA's POWER API
         
         power_url = "https://power.larc.nasa.gov/api/temporal/daily/point"
@@ -889,11 +834,7 @@ def fetch_goes_data(lat, lon):
 # ============================================
 
 def fetch_sentinel_data(lat, lon):
-    """
-    Query Sentinel-2/3 data availability from Copernicus Data Space
-    Sentinel-2: High-resolution optical imagery (10m) - good for snow mapping
-    Sentinel-3: Land Surface Temperature and snow cover
-    """
+    """Query Sentinel-2/3 data availability from Copernicus Data Space"""
     data = {
         'source': 'Sentinel',
         'available': False,
@@ -956,10 +897,7 @@ def fetch_sentinel_data(lat, lon):
 # ============================================
 
 def fetch_nsidc_data(lat, lon):
-    """
-    Query NSIDC (National Snow and Ice Data Center) for snow products
-    Including AMSR-E/AMSR2 SWE data
-    """
+    """Query NSIDC (National Snow and Ice Data Center) for snow products"""
     data = {
         'source': 'NSIDC',
         'available': False,
@@ -1001,15 +939,7 @@ def fetch_nsidc_data(lat, lon):
 # ============================================
 
 def fetch_meteomatics_data(lat, lon):
-    """
-    Fetch weather model data that incorporates satellite observations
-    Uses Open-Meteo as a free alternative to Meteomatics
-    
-    Provides additional parameters:
-    - Precipitation type discrimination
-    - High-resolution temperature profiles
-    - Wind at multiple heights
-    """
+    """Fetch weather model data that incorporates satellite observations"""
     data = {
         'source': 'Multi-Model-Ensemble',
         'available': False,
@@ -1074,10 +1004,7 @@ def fetch_meteomatics_data(lat, lon):
     return data
 
 def fetch_ecmwf_ensemble(lat, lon):
-    """
-    Fetch ECMWF ensemble forecast data via Open-Meteo
-    Provides uncertainty estimates for weather parameters
-    """
+    """Fetch ECMWF ensemble forecast data via Open-Meteo"""
     data = {
         'source': 'ECMWF_Ensemble',
         'available': False,
@@ -1112,10 +1039,7 @@ def fetch_ecmwf_ensemble(lat, lon):
     return data
 
 def fetch_climate_normals(lat, lon):
-    """
-    Fetch climate normals to compare current conditions against historical averages
-    Uses Open-Meteo climate API
-    """
+    """Fetch climate normals to compare current conditions against historical averages"""
     data = {
         'source': 'Climate_Normals',
         'available': False,
@@ -1153,10 +1077,7 @@ def fetch_climate_normals(lat, lon):
     return data
 
 def fetch_snowpack_model_data(lat, lon, elevation):
-    """
-    Estimate snowpack properties using elevation-based models
-    Combines satellite snow cover with terrain analysis
-    """
+    """Estimate snowpack properties using elevation-based models"""
     data = {
         'source': 'Snowpack_Model',
         'available': True,
@@ -1194,10 +1115,7 @@ def fetch_snowpack_model_data(lat, lon, elevation):
     return data
 
 def fetch_avalanche_bulletin_regions(lat, lon):
-    """
-    Identify avalanche forecast regions for the location
-    Maps to known avalanche forecasting organizations
-    """
+    """Identify avalanche forecast regions for the location"""
     data = {
         'source': 'Avalanche_Regions',
         'available': True,
@@ -1236,16 +1154,7 @@ def fetch_avalanche_bulletin_regions(lat, lon):
 # ============================================
 
 def fetch_nearby_weather_stations(lat, lon, radius_km=50):
-    """
-    Fetch data from nearby weather stations using Open-Meteo's weather station API
-    and other public weather station networks.
-    
-    Networks included:
-    - Synoptic/MesoWest stations
-    - NOAA ISD (Integrated Surface Database)
-    - WMO weather stations
-    - Regional mesonets
-    """
+    """Fetch data from nearby weather stations using Open-Meteo's weather station API"""
     data = {
         'source': 'Nearby_Weather_Stations',
         'available': False,
@@ -1258,8 +1167,7 @@ def fetch_nearby_weather_stations(lat, lon, radius_km=50):
     }
     
     try:
-        # Use Open-Meteo's historical weather API which uses nearby station data
-        # This effectively gives us interpolated data from surrounding stations
+        # Open-Meteo's historical API, interpolated from nearby stations
         url = "https://api.open-meteo.com/v1/forecast"
         
         params = {
@@ -1299,17 +1207,7 @@ def fetch_nearby_weather_stations(lat, lon, radius_km=50):
     return data
 
 def fetch_snotel_data(lat, lon):
-    """
-    Fetch SNOTEL (SNOwpack TELemetry) data for US mountain locations.
-    SNOTEL provides automated snow and climate monitoring.
-    
-    Parameters measured:
-    - Snow Water Equivalent (SWE)
-    - Snow Depth
-    - Precipitation
-    - Air Temperature
-    - Soil Moisture/Temperature
-    """
+    """Fetch SNOTEL (SNOwpack TELemetry) data for US mountain locations."""
     data = {
         'source': 'SNOTEL',
         'available': False,
@@ -1330,7 +1228,7 @@ def fetch_snotel_data(lat, lon):
         # NRCS AWDB (Air-Water Database) Web Service
         # This is the official SNOTEL data source
         
-        # First, find nearby SNOTEL stations using the station metadata
+        # Find nearby SNOTEL stations from the station metadata
         station_url = "https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/stations"
         
         params = {
@@ -1412,17 +1310,7 @@ def fetch_snotel_data(lat, lon):
     return data
 
 def fetch_mesowest_data(lat, lon, radius_miles=30):
-    """
-    Fetch data from MesoWest/Synoptic Data network.
-    This includes thousands of weather stations across North America.
-    
-    Station types:
-    - NWS ASOS/AWOS
-    - State DOT road weather
-    - University mesonets
-    - Ski area weather stations
-    - Agricultural networks
-    """
+    """Fetch data from MesoWest/Synoptic Data network."""
     data = {
         'source': 'MesoWest',
         'available': False,
@@ -1432,7 +1320,7 @@ def fetch_mesowest_data(lat, lon, radius_miles=30):
     }
     
     try:
-        # Synoptic Data API (formerly MesoWest) - public access endpoint
+        # Synoptic Data API (formerly MesoWest)
         # Note: For production use, you'd want an API token
         
         url = "https://api.synopticdata.com/v2/stations/latest"
@@ -1482,10 +1370,7 @@ def fetch_mesowest_data(lat, lon, radius_miles=30):
     return data
 
 def fetch_wmo_stations(lat, lon):
-    """
-    Fetch data from WMO (World Meteorological Organization) synoptic stations.
-    These are official weather stations with standardized reporting.
-    """
+    """Fetch data from WMO (World Meteorological Organization) synoptic stations."""
     data = {
         'source': 'WMO_Stations',
         'available': False,
@@ -1493,7 +1378,7 @@ def fetch_wmo_stations(lat, lon):
     }
     
     try:
-        # Use NOAA's ISD (Integrated Surface Database) which includes WMO stations
+        # NOAA ISD, which includes WMO stations
         # Available through Open-Meteo's historical API
         
         url = "https://archive-api.open-meteo.com/v1/archive"
@@ -1541,14 +1426,7 @@ def fetch_wmo_stations(lat, lon):
 # ============================================
 
 def fetch_smap_data(lat, lon):
-    """
-    Fetch NASA SMAP (Soil Moisture Active Passive) data.
-    
-    SMAP provides:
-    - Soil moisture (useful for ground conditions)
-    - Freeze/thaw state (critical for avalanche assessment)
-    - L-band brightness temperature
-    """
+    """Fetch NASA SMAP (Soil Moisture Active Passive) data."""
     data = {
         'source': 'SMAP',
         'available': False,
@@ -1588,14 +1466,7 @@ def fetch_smap_data(lat, lon):
     return data
 
 def fetch_gpm_precipitation(lat, lon):
-    """
-    Fetch NASA GPM (Global Precipitation Measurement) data.
-    
-    GPM provides:
-    - High-resolution precipitation estimates
-    - Precipitation type (rain vs snow)
-    - Global coverage with 30-minute updates
-    """
+    """Fetch NASA GPM (Global Precipitation Measurement) data."""
     data = {
         'source': 'GPM',
         'available': False,
@@ -1636,14 +1507,7 @@ def fetch_gpm_precipitation(lat, lon):
     return data
 
 def fetch_landsat_snow(lat, lon):
-    """
-    Query Landsat 8/9 data for high-resolution snow mapping.
-    
-    Landsat provides:
-    - 30m resolution snow/ice mapping
-    - Surface reflectance for albedo estimation
-    - Thermal data for surface temperature
-    """
+    """Query Landsat 8/9 data for high-resolution snow mapping."""
     data = {
         'source': 'Landsat',
         'available': False,
@@ -1685,75 +1549,61 @@ def fetch_landsat_snow(lat, lon):
     
     return data
 
-def fetch_aster_dem(lat, lon):
-    """
-    Fetch ASTER GDEM terrain data for slope analysis.
-    
-    Terrain data is crucial for avalanche assessment:
-    - Slope angle (>30° typically avalanche terrain)
-    - Aspect (sun exposure affects snow stability)
-    - Elevation (temperature lapse rate)
-    """
+ASPECT_NAMES = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+
+
+def fetch_terrain_at_point(lat, lon, spacing_m=90.0):
+    """Elevation, slope angle and aspect at the exact point."""
     data = {
-        'source': 'ASTER_DEM',
+        'source': 'Copernicus GLO-90 DEM (Open-Meteo)',
         'available': False,
         'elevation': None,
-        'slope_estimate': None
+        'slope_estimate': None,
+        'aspect_deg': None,
+        'aspect_cardinal': None,
     }
-    
     try:
-        # Use Open-Meteo elevation API which uses ASTER/SRTM data
-        url = f"https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}"
-        
-        response = requests.get(url, timeout=5)
-        
-        if response.status_code == 200:
-            result = response.json()
-            elevation = result.get('elevation', [None])[0]
-            
-            if elevation is not None:
-                data['available'] = True
-                data['elevation'] = elevation
-                
-                # Get elevations at nearby points to estimate slope
-                # Sample points ~100m away in each direction
-                delta = 0.001  # ~100m at mid-latitudes
-                
-                # North, South, East, West points
-                points = [
-                    (lat + delta, lon),
-                    (lat - delta, lon),
-                    (lat, lon + delta),
-                    (lat, lon - delta)
-                ]
-                
-                elevations = [elevation]
-                for plat, plon in points:
-                    purl = f"https://api.open-meteo.com/v1/elevation?latitude={plat}&longitude={plon}"
-                    presp = requests.get(purl, timeout=3)
-                    if presp.status_code == 200:
-                        pelev = presp.json().get('elevation', [None])[0]
-                        if pelev:
-                            elevations.append(pelev)
-                
-                if len(elevations) > 1:
-                    # Estimate slope from elevation differences
-                    max_diff = max(elevations) - min(elevations)
-                    # Rough slope angle estimate (100m horizontal distance)
-                    slope_deg = math.degrees(math.atan(max_diff / 100))
-                    data['slope_estimate'] = round(slope_deg, 1)
-                    data['is_avalanche_terrain'] = slope_deg >= 30
-                    
+        dlat = spacing_m / 111320.0
+        dlon = spacing_m / (111320.0 * max(math.cos(math.radians(lat)), 1e-6))
+        # Rows north to south, columns west to east. The centre is the point.
+        offsets = [(r, c) for r in (1, 0, -1) for c in (-1, 0, 1)]
+        lats = [lat + r * dlat for r, c in offsets]
+        lons = [wrap_longitude(lon + c * dlon) for r, c in offsets]
+        response = get_http_session().get(
+            "https://api.open-meteo.com/v1/elevation",
+            params={
+                'latitude': ','.join(f"{v:.6f}" for v in lats),
+                'longitude': ','.join(f"{v:.6f}" for v in lons),
+            },
+            timeout=5,
+        )
+        if response.status_code != 200:
+            data['error'] = f"Elevation API returned status {response.status_code}"
+            return data
+        z = response.json().get('elevation', [])
+        if len(z) != 9 or any(v is None for v in z):
+            data['error'] = 'Elevation API returned incomplete data'
+            return data
+        a, b, c, d, e, f, g, h, i = z
+        data['available'] = True
+        data['elevation'] = e
+        dz_east = ((c + 2 * f + i) - (a + 2 * d + g)) / (8 * spacing_m)
+        dz_north = ((a + 2 * b + c) - (g + 2 * h + i)) / (8 * spacing_m)
+        slope_deg = math.degrees(math.atan(math.hypot(dz_east, dz_north)))
+        data['slope_estimate'] = round(slope_deg, 1)
+        data['is_avalanche_terrain'] = slope_deg >= 30
+        if slope_deg >= 2:
+            # Downhill direction, as a compass bearing
+            aspect = (math.degrees(math.atan2(-dz_east, -dz_north)) + 360) % 360
+            data['aspect_deg'] = round(aspect)
+            data['aspect_cardinal'] = ASPECT_NAMES[int((aspect + 22.5) // 45) % 8]
     except Exception as e:
         data['error'] = str(e)
-    
     return data
 
+
 def fetch_ski_resort_weather(lat, lon, radius_km=100):
-    """
-    Check for nearby ski resort weather stations.
-    Ski resorts often have detailed snow and weather data.
-    """
+    """Check for nearby ski resort weather stations."""
     data = {
         'source': 'Ski_Resort_Stations',
         'available': False,
@@ -1761,7 +1611,7 @@ def fetch_ski_resort_weather(lat, lon, radius_km=100):
     }
     
     # Major ski resort coordinates for reference
-    # In a full implementation, this would be a comprehensive database
+    # A full version would use a complete database
     ski_resorts = [
         {'name': 'Whistler Blackcomb', 'lat': 50.1163, 'lon': -122.9574, 'region': 'BC, Canada'},
         {'name': 'Jackson Hole', 'lat': 43.5875, 'lon': -110.8279, 'region': 'WY, USA'},
@@ -1798,18 +1648,7 @@ def fetch_ski_resort_weather(lat, lon, radius_km=100):
 # ============================================
 
 def fetch_snodas_data(lat, lon):
-    """
-    Fetch SNODAS (Snow Data Assimilation System) data for CONUS.
-    
-    SNODAS provides the BEST snow products for the US:
-    - Snow depth (1km resolution)
-    - Snow Water Equivalent (SWE)
-    - Snow melt runoff
-    - Sublimation
-    - Daily updates combining ground + satellite + models
-    
-    Returns actual values when available!
-    """
+    """Fetch SNODAS (Snow Data Assimilation System) data for CONUS."""
     data = {
         'source': 'SNODAS',
         'available': False,
@@ -1866,17 +1705,7 @@ def fetch_snodas_data(lat, lon):
 
 
 def fetch_amsr2_snow_data(lat, lon):
-    """
-    Fetch AMSR2 (Advanced Microwave Scanning Radiometer 2) snow data.
-    
-    AMSR2 advantages:
-    - Works through clouds (microwave sensor)
-    - Provides Snow Water Equivalent (SWE) estimates
-    - Daily global coverage at ~25km resolution
-    - Detects snow even in forested areas
-    
-    Returns actual SWE values when data is available.
-    """
+    """Fetch AMSR2 (Advanced Microwave Scanning Radiometer 2) snow data."""
     data = {
         'source': 'AMSR2',
         'available': False,
@@ -1920,18 +1749,7 @@ def fetch_amsr2_snow_data(lat, lon):
 
 
 def fetch_modis_albedo(lat, lon):
-    """
-    Fetch MODIS snow albedo product (MCD43A3).
-    
-    Albedo is CRITICAL for energy balance:
-    - Fresh snow: 0.8-0.9 (reflects most solar radiation)
-    - Old/dirty snow: 0.5-0.7 (absorbs more)
-    - Wet snow: 0.4-0.6 (absorbs much more, melts faster)
-    
-    Low albedo = more energy absorption = faster melt = higher instability
-    
-    Returns actual albedo values for the location.
-    """
+    """Fetch MODIS snow albedo product (MCD43A3)."""
     data = {
         'source': 'MODIS_Albedo',
         'available': False,
@@ -1982,17 +1800,7 @@ def fetch_modis_albedo(lat, lon):
 
 
 def fetch_viirs_lst(lat, lon):
-    """
-    Fetch VIIRS Land Surface Temperature (VNP21A1).
-    
-    VIIRS LST provides:
-    - Higher resolution (750m) than MODIS
-    - Day and night surface temperature
-    - Direct measurement of snow surface temperature
-    - Better for TSS_mod than calculations!
-    
-    Returns actual surface temperature values.
-    """
+    """Fetch VIIRS Land Surface Temperature (VNP21A1)."""
     data = {
         'source': 'VIIRS_LST',
         'available': False,
@@ -2039,18 +1847,7 @@ def fetch_viirs_lst(lat, lon):
 
 
 def fetch_sentinel1_sar(lat, lon):
-    """
-    Fetch Sentinel-1 SAR (Synthetic Aperture Radar) data.
-    
-    SAR is INVALUABLE for snow because it:
-    - Works through clouds (radar wavelength)
-    - Detects WET SNOW vs DRY SNOW (backscatter changes dramatically)
-    - Can detect recent avalanche debris
-    - Shows snow melt patterns
-    - 10m resolution
-    
-    Wet snow has much lower backscatter than dry snow.
-    """
+    """Fetch Sentinel-1 SAR (Synthetic Aperture Radar) data."""
     data = {
         'source': 'Sentinel-1_SAR',
         'available': False,
@@ -2108,15 +1905,7 @@ def fetch_sentinel1_sar(lat, lon):
 
 
 def fetch_globsnow_swe(lat, lon):
-    """
-    Fetch GlobSnow SWE (Snow Water Equivalent) data.
-    
-    GlobSnow provides:
-    - Daily SWE estimates for Northern Hemisphere
-    - Combines satellite microwave + ground observations
-    - 25km resolution
-    - Long time series (1979-present) for trend analysis
-    """
+    """Fetch GlobSnow SWE (Snow Water Equivalent) data."""
     data = {
         'source': 'GlobSnow',
         'available': False,
@@ -2146,15 +1935,7 @@ def fetch_globsnow_swe(lat, lon):
 
 
 def fetch_icesat2_snow(lat, lon):
-    """
-    Fetch ICESat-2 laser altimetry data for snow depth.
-    
-    ICESat-2 provides:
-    - High-precision elevation measurements (~10cm vertical accuracy)
-    - Can detect snow depth changes over time
-    - Limited spatial coverage (orbit tracks only)
-    - Best for monitoring snow accumulation trends
-    """
+    """Fetch ICESat-2 laser altimetry data for snow depth."""
     data = {
         'source': 'ICESat-2',
         'available': False,
@@ -2200,15 +1981,7 @@ def fetch_icesat2_snow(lat, lon):
 
 
 def fetch_copernicus_snow(lat, lon):
-    """
-    Fetch Copernicus Global Land Service snow products.
-    
-    Products available:
-    - Snow Cover Extent (SCE) - binary snow/no snow
-    - Fractional Snow Cover (FSC) - % of pixel covered
-    - Snow Water Equivalent (SWE)
-    - 500m resolution, daily updates for NH
-    """
+    """Fetch Copernicus Global Land Service snow products."""
     data = {
         'source': 'Copernicus_GLS',
         'available': False,
@@ -2219,7 +1992,7 @@ def fetch_copernicus_snow(lat, lon):
     }
     
     try:
-        # Copernicus Global Land covers Northern Hemisphere primarily
+        # Copernicus Global Land: mainly the Northern Hemisphere
         if lat < 25:
             data['coverage'] = 'Limited coverage below 25°N'
             return data
@@ -2242,15 +2015,7 @@ def fetch_copernicus_snow(lat, lon):
 
 
 def fetch_grace_water_storage(lat, lon):
-    """
-    Fetch GRACE-FO terrestrial water storage anomalies.
-    
-    GRACE/GRACE-FO measures:
-    - Total water storage changes (groundwater + snow + soil moisture)
-    - Monthly resolution at ~300km
-    - Useful for detecting abnormal water accumulation in watersheds
-    - Can indicate unusual snowpack conditions at regional scale
-    """
+    """Fetch GRACE-FO terrestrial water storage anomalies."""
     data = {
         'source': 'GRACE_FO',
         'available': False,
@@ -2293,18 +2058,11 @@ def fetch_grace_water_storage(lat, lon):
 
 
 # ============================================
-# REAL-TIME WEATHER (Open-Meteo - incorporates satellite data)
+# REAL-TIME WEATHER (Open-Meteo)
 # ============================================
 
 def fetch_weather_data(lat, lon):
-    """
-    Fetch real-time weather and environmental data from Open-Meteo API
-    Open-Meteo integrates data from multiple sources including:
-    - ICON (German Weather Service)
-    - GFS (NOAA)
-    - ERA5 reanalysis
-    - Satellite observations
-    """
+    """Fetch real-time weather and environmental data from Open-Meteo API"""
     try:
         current_url = f"https://api.open-meteo.com/v1/forecast"
         
@@ -2363,7 +2121,7 @@ def fetch_weather_data(lat, lon):
         if response.status_code == 200:
             data = response.json()
             # Verify the API returned data for our exact coordinates
-            # Open-Meteo snaps to its grid, so we log the actual coords used
+            # Open-Meteo snaps to its grid, so log the coords it used
             api_lat = data.get('latitude', lat)
             api_lon = data.get('longitude', lon)
             data['available'] = True
@@ -2391,10 +2149,7 @@ def fetch_weather_data(lat, lon):
 # ============================================
 
 def calculate_snow_surface_temperature(air_temp, incoming_lw, outgoing_lw, wind_speed):
-    """
-    Calculate snow surface temperature using energy balance
-    TSS ≈ ((OLWR / (ε * σ))^0.25) - 273.15
-    """
+    """Calculate snow surface temperature using energy balance"""
     sigma = 5.67e-8  # Stefan-Boltzmann constant
     emissivity = 0.98  # Snow emissivity
     
@@ -2404,7 +2159,7 @@ def calculate_snow_surface_temperature(air_temp, incoming_lw, outgoing_lw, wind_
         tss = tss_k - 273.15
     else:
         # Estimate from air temp and radiative cooling
-        # Snow surface is typically colder than air due to radiative cooling
+        # Snow surface is usually colder than air (radiative cooling)
         if air_temp < 0:
             tss = air_temp - 2 - (wind_speed * 0.1)  # Colder with more wind
         else:
@@ -2413,10 +2168,7 @@ def calculate_snow_surface_temperature(air_temp, incoming_lw, outgoing_lw, wind_
     return min(tss, 0)  # Snow surface temp cannot exceed 0°C
 
 def calculate_sensible_heat_flux(air_temp, surface_temp, wind_speed, pressure=101325):
-    """
-    Calculate sensible heat flux using bulk aerodynamic formula
-    Qs = ρ * cp * Ch * U * (Ta - Ts)
-    """
+    """Calculate sensible heat flux using bulk aerodynamic formula"""
     rho = pressure / (287 * (air_temp + 273.15))  # Air density
     cp = 1005  # Specific heat of air (J/kg/K)
     Ch = 0.002  # Bulk transfer coefficient for heat (typical for snow)
@@ -2425,11 +2177,8 @@ def calculate_sensible_heat_flux(air_temp, surface_temp, wind_speed, pressure=10
     return qs
 
 def calculate_latent_heat_flux(air_temp, surface_temp, relative_humidity, wind_speed, pressure=101325):
-    """
-    Calculate latent heat flux (sublimation/evaporation)
-    Ql = ρ * Lv * Ce * U * (qa - qs)
-    """
-    # Saturation vapor pressure (Clausius-Clapeyron approximation)
+    """Calculate latent heat flux (sublimation/evaporation)"""
+    # Saturation vapor pressure (Clausius-Clapeyron)
     def sat_vapor_pressure(T):
         return 611.2 * math.exp(17.67 * T / (T + 243.5))
     
@@ -2454,10 +2203,7 @@ def calculate_latent_heat_flux(air_temp, surface_temp, relative_humidity, wind_s
     return ql
 
 def calculate_liquid_water_content(air_temp, snow_depth, solar_radiation, time_hours_above_zero=0):
-    """
-    Estimate liquid water content in snowpack based on energy input
-    Uses degree-day and radiation melt models
-    """
+    """Estimate liquid water content in snowpack based on energy input"""
     if snow_depth <= 0:
         return 0, 0, 0, 0
     
@@ -2486,16 +2232,7 @@ def calculate_liquid_water_content(air_temp, snow_depth, solar_radiation, time_h
     return water, mean_lwc, max_lwc, std_lwc
 
 def calculate_stability_index(snow_depth, new_snow_24h, air_temp, rain_on_snow, wind_speed, lwc):
-    """
-    Calculate skier stability index (S5)
-    Lower values = less stable
-    
-    Based on:
-    - New snow loading
-    - Temperature conditions
-    - Liquid water presence
-    - Wind loading
-    """
+    """Calculate skier stability index (S5)"""
     s5 = 3.0  # Base stability (good conditions)
     
     # New snow loading effect
@@ -2549,50 +2286,7 @@ def calculate_stability_index(snow_depth, new_snow_24h, air_temp, rain_on_snow, 
 # ============================================
 
 def fetch_all_satellite_data(lat, lon, progress_callback=None):
-    """
-    Aggregate data from all satellite and ground-based sources
-    Returns a dictionary with data from each source and fetch status
-    
-    Data Sources (31 total):
-    === SATELLITE SOURCES ===
-    1. Open-Meteo (Real-time weather, integrates multiple models)
-    2. ERA5 Reanalysis (ECMWF historical data)
-    3. ERA5-Land (High-resolution land surface)
-    4. NASA Earthdata (MODIS/VIIRS satellite products)
-    5. NASA GIBS (Global imagery and derived products)
-    6. NASA POWER (CERES radiation, MERRA-2 reanalysis)
-    7. Sentinel (Copernicus high-resolution SAR/optical)
-    8. NSIDC (Snow and ice products)
-    9. SMAP (Soil moisture and freeze/thaw)
-    10. GPM (Global Precipitation Measurement)
-    11. Landsat (30m snow mapping)
-    12. ASTER DEM (Terrain analysis)
-    
-    === ADVANCED SNOW PRODUCTS ===
-    13. SNODAS (1km SWE/depth for US - BEST US snow data!)
-    14. AMSR2 (Microwave SWE - works through clouds)
-    15. MODIS Albedo (MCD43A3 - critical for energy balance)
-    16. VIIRS LST (750m surface temperature)
-    17. Sentinel-1 SAR (Wet snow detection)
-    18. GlobSnow SWE (Northern Hemisphere)
-    19. ICESat-2 (High-precision snow depth)
-    20. Copernicus Snow (500m fractional snow cover)
-    21. GRACE-FO (Regional water storage anomalies)
-    
-    === WEATHER STATION NETWORKS ===
-    13. Nearby Weather Stations (Open-Meteo interpolation)
-    14. SNOTEL (NRCS Western US snow telemetry)
-    15. MesoWest/Synoptic (Regional weather networks)
-    16. WMO Stations (Official meteorological stations)
-    17. Ski Resort Weather (Mountain weather data)
-    
-    === MODEL/ANALYSIS PRODUCTS ===
-    18. Multi-Model Ensemble (forecast uncertainty)
-    19. ECMWF Ensemble (probabilistic forecasts)
-    20. Climate Normals (historical comparison)
-    21. Snowpack Model (elevation-based estimates)
-    22. Avalanche Regions (regional forecast links)
-    """
+    """Aggregate data from all satellite and ground-based sources"""
     results = {
         'location': {'lat': lat, 'lon': lon},
         'timestamp': datetime.now().isoformat(),
@@ -2619,7 +2313,7 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
         ('SMAP Soil Moisture', lambda: fetch_smap_data(lat, lon)),
         ('GPM Precipitation', lambda: fetch_gpm_precipitation(lat, lon)),
         ('Landsat Snow Cover', lambda: fetch_landsat_snow(lat, lon)),
-        ('ASTER DEM/Terrain', lambda: fetch_aster_dem(lat, lon)),
+        ('Terrain (Copernicus DEM)', lambda: fetch_terrain_at_point(lat, lon)),
         
         # === ADVANCED SATELLITE SNOW PRODUCTS ===
         ('SNODAS (US Snow)', lambda: fetch_snodas_data(lat, lon)),
@@ -2650,8 +2344,7 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
     # ============================================
     # PARALLEL API FETCHING using ThreadPoolExecutor
     # ============================================
-    # This significantly speeds up data collection by fetching from
-    # multiple sources simultaneously instead of sequentially.
+    # Fetch from all sources at once, not one after another
     # Typical speedup: 3-5x faster than sequential fetching.
     
     completed_count = 0
@@ -2684,8 +2377,7 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
     
     # Use ThreadPoolExecutor for parallel fetching
     # Limit to 8 workers to avoid overwhelming APIs
-    # Not a `with` block: leaving one waits for every thread, which is how a single
-    # dead server used to hold the page. The pool is shut down without waiting below.
+    # Not a `with` block: that would wait for every thread.
     executor = ThreadPoolExecutor(max_workers=8)
     try:
         # Submit all fetch tasks
@@ -2694,14 +2386,14 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
             for source in sources
         }
         
-        # Process results as they complete, up to FETCH_DEADLINE seconds in all
+        # Take results as they finish, up to FETCH_DEADLINE seconds
         for future in as_completed(future_to_source, timeout=FETCH_DEADLINE):
             source_name = future_to_source[future]
             completed_count += 1
             
             # Update progress with source name
             if progress_callback:
-                progress_callback(completed_count / total_sources, f"🛰️ Fetching data... ({completed_count}/{total_sources}) — ✅ {source_name}")
+                progress_callback(completed_count / total_sources, f"Fetching data... ({completed_count}/{total_sources}): {source_name}")
             
             try:
                 name, source_data, quality, error = future.result()
@@ -2721,7 +2413,7 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
                     results['sources'][source_name] = {'error': str(e), 'available': False}
                     results['data_quality'][source_name] = 'failed'
     except FuturesTimeout:
-        # Whatever has not answered yet is left out so the page can carry on
+        # Whatever has not answered is left out
         with results_lock:
             for future, source_name in future_to_source.items():
                 if source_name not in results['data_quality']:
@@ -2733,8 +2425,7 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
     
-    # Sources that were asked but gave an error or no answer (not the ones that
-    # simply have no data for this place)
+    # Sources that gave an error or no answer
     results['not_responding'] = [
         name for name, _ in sources
         if isinstance(results['sources'].get(name), dict) and results['sources'][name].get('error')
@@ -2751,18 +2442,7 @@ def fetch_all_satellite_data(lat, lon, progress_callback=None):
     return results
 
 def process_satellite_data(satellite_data, elevation=1500):
-    """
-    Process all satellite data into model input features
-    Combines data from multiple sources with quality weighting
-    Integrates satellite, weather station, and model data
-    
-    Now includes advanced satellite products:
-    - SNODAS (1km SWE/depth for US)
-    - AMSR2 (Microwave SWE)
-    - MODIS Albedo (energy balance)
-    - VIIRS LST (surface temperature)
-    - Sentinel-1 SAR (wet snow detection)
-    """
+    """Process all satellite data into model input features"""
     inputs = {}
     data_sources_used = []
     
@@ -2775,7 +2455,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     smap = satellite_data['sources'].get('SMAP Soil Moisture', {})
     gpm = satellite_data['sources'].get('GPM Precipitation', {})
     landsat = satellite_data['sources'].get('Landsat Snow Cover', {})
-    aster = satellite_data['sources'].get('ASTER DEM/Terrain', {})
+    terrain = satellite_data['sources'].get('Terrain (Copernicus DEM)', {})
     
     # === Advanced Satellite Snow Products ===
     snodas = satellite_data['sources'].get('SNODAS (US Snow)', {})
@@ -2807,7 +2487,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     ta_value = None
     ta_source = None
     
-    # Priority 1: SNOTEL (most accurate for mountain snow conditions)
+    # Priority 1: SNOTEL (most accurate in the mountains)
     if snotel.get('available') and snotel.get('stations'):
         for station in snotel['stations']:
             if station.get('air_temp_c') is not None:
@@ -2831,7 +2511,7 @@ def process_satellite_data(satellite_data, elevation=1500):
                 ta_source = f"WMO ({station.get('station_name', 'Unknown')})"
                 break
     
-    # Priority 4: Nearby weather stations (Open-Meteo interpolation)
+    # Priority 4: nearby weather stations
     if ta_value is None and nearby_stations.get('available') and nearby_stations.get('temperature_2m') is not None:
         ta_value = nearby_stations['temperature_2m']
         ta_source = "Nearby Stations (interpolated)"
@@ -2900,11 +2580,11 @@ def process_satellite_data(satellite_data, elevation=1500):
         # Fallback to ERA5 or Open-Meteo
         if era5.get('available') and era5.get('daily_radiation'):
             daily_rad = era5['daily_radiation']
-            inputs['ISWR_daily'] = daily_rad[-1] * 1e6 / 86400 if daily_rad and daily_rad[-1] else 100
+            inputs['ISWR_daily'] = daily_rad[-1] * MJ_PER_DAY_TO_W if daily_rad and daily_rad[-1] else 100
             data_sources_used.append(('ISWR_daily', 'ERA5'))
         elif weather and 'daily' in weather:
             daily_rad = weather['daily'].get('shortwave_radiation_sum', [0])[-1]
-            inputs['ISWR_daily'] = daily_rad * 1e6 / 86400 if daily_rad else 100
+            inputs['ISWR_daily'] = daily_rad * MJ_PER_DAY_TO_W if daily_rad else 100
             data_sources_used.append(('ISWR_daily', 'Open-Meteo'))
         else:
             inputs['ISWR_daily'] = 100
@@ -2926,7 +2606,6 @@ def process_satellite_data(satellite_data, elevation=1500):
     inputs['ISWR_h_daily'] = inputs['ISWR_daily'] * 0.95  # Horizontal component
     
     # Longwave radiation (calculated from temperature)
-    sigma = 5.67e-8  # Stefan-Boltzmann constant
     
     # Get humidity for emissivity calculation
     rel_humidity = 70  # Default
@@ -2934,9 +2613,7 @@ def process_satellite_data(satellite_data, elevation=1500):
         rel_humidity = weather['current'].get('relative_humidity_2m', 70) or 70
     
     # Incoming LW from atmosphere
-    temp_k = inputs['TA'] + 273.15
-    emissivity_sky = 0.7 + 0.003 * rel_humidity  # Approximation
-    inputs['ILWR'] = emissivity_sky * sigma * (temp_k ** 4)
+    inputs['ILWR'] = incoming_longwave(inputs['TA'], rel_humidity)
     inputs['ILWR_daily'] = inputs['ILWR']
     data_sources_used.append(('ILWR', 'Calculated (Stefan-Boltzmann)'))
     
@@ -2952,7 +2629,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     # ========================================
     # 3. SNOW PROPERTIES (max_height, SWE)
     # Sources: SNODAS, SNOTEL, AMSR2, MesoWest, ERA5, Open-Meteo
-    # Priority: SNODAS (1km) > SNOTEL > AMSR2 > Ground stations > Satellite reanalysis
+    # Priority: SNODAS > SNOTEL > AMSR2 > ground stations > reanalysis
     # ========================================
     
     # Snow depth - try multiple sources
@@ -2970,7 +2647,7 @@ def process_satellite_data(satellite_data, elevation=1500):
             swe_value = snodas['swe_mm']
             swe_source = 'SNODAS (1km assimilated)'
     
-    # Priority 2: SNOTEL (most accurate ground stations for snow)
+    # Priority 2: SNOTEL
     if snow_depth is None and snotel.get('available') and snotel.get('stations'):
         for station in snotel['stations']:
             if station.get('snow_depth_in') is not None:
@@ -2982,11 +2659,11 @@ def process_satellite_data(satellite_data, elevation=1500):
             if snow_depth is not None:
                 break
     
-    # Priority 3: AMSR2 Microwave SWE (works through clouds, global coverage)
+    # Priority 3: AMSR2 microwave SWE (works through clouds)
     if swe_value is None and amsr2.get('available') and amsr2.get('swe_mm') is not None:
         swe_value = amsr2['swe_mm']
         swe_source = 'AMSR2 Microwave (25km)'
-        # Estimate snow depth from SWE if not available (typical 250 kg/m³ density)
+        # Snow depth from SWE if missing (250 kg/m³)
         if snow_depth is None:
             snow_depth = swe_value / 250  # SWE mm / density = depth in m
             snow_depth_source = 'AMSR2 (derived from SWE)'
@@ -3030,7 +2707,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     inputs['max_height'] = snow_depth if snow_depth is not None else 0
     data_sources_used.append(('max_height', snow_depth_source or 'Default'))
     
-    # ICESat-2 snow depth change (high precision if track available)
+    # ICESat-2 snow depth change, if a track is available
     if icesat2.get('available') and icesat2.get('snow_depth_change_m') is not None:
         # ICESat-2 provides very accurate elevation change
         data_sources_used.append(('height_precision', 'ICESat-2 (10cm accuracy)'))
@@ -3046,20 +2723,14 @@ def process_satellite_data(satellite_data, elevation=1500):
         inputs['max_height_2_diff'] = 0
         inputs['max_height_3_diff'] = 0
     
-    # SWE - already set from priority sources above, or use fallbacks
+    # SWE: set above, or use fallbacks
     if swe_value is not None:
         inputs['SWE_daily'] = swe_value
         data_sources_used.append(('SWE_daily', swe_source))
-    elif era5.get('available') and era5.get('daily_snowfall'):
-        daily_snow = era5['daily_snowfall'][-1] if era5['daily_snowfall'] else 0
-        inputs['SWE_daily'] = inputs['max_height'] * 300  # Whole snowpack, about 300 kg/m³ as in the training data
-        data_sources_used.append(('SWE_daily', 'ERA5 (estimated)'))
-    elif weather and 'daily' in weather:
-        daily_snow = weather['daily'].get('snowfall_sum', [0])[-1] or 0
-        inputs['SWE_daily'] = inputs['max_height'] * 300
-        data_sources_used.append(('SWE_daily', 'Open-Meteo (estimated)'))
     else:
-        inputs['SWE_daily'] = 0
+        # Nothing measured: water from depth (about 300 kg/m³, as in training)
+        inputs['SWE_daily'] = inputs['max_height'] * SNOWPACK_DENSITY
+        data_sources_used.append(('SWE_daily', f'From snow depth ({SNOWPACK_DENSITY:.0f} kg/m³)'))
     
     # Rain - check GPM first for more accurate precipitation
     rain_value = None
@@ -3076,8 +2747,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     inputs['MS_Rain_daily'] = rain_value if rain_value is not None else 0
     
     # ========================================
-    # 4. SNOW SURFACE TEMPERATURE (TSS_mod) & WIND
-    # Wind from best available source, TSS calculated from physics
+    # 4. WIND
     # ========================================
     
     # Wind speed - try multiple sources
@@ -3116,9 +2786,9 @@ def process_satellite_data(satellite_data, elevation=1500):
                 wind_source = f"Ski Resort ({resort.get('name', 'Unknown')})"
                 break
     
-    # Priority 5: Open-Meteo
+    # Priority 5: Open-Meteo (km/h by default, m/s here)
     if wind_speed is None and weather and 'current' in weather:
-        wind_speed = weather['current'].get('wind_speed_10m', 5) or 5
+        wind_speed = open_meteo_wind_ms(weather.get('current_units'), weather['current'].get('wind_speed_10m')) or 5
         wind_source = 'Open-Meteo'
     
     # Default fallback
@@ -3129,14 +2799,15 @@ def process_satellite_data(satellite_data, elevation=1500):
     data_sources_used.append(('wind_speed', wind_source))
     
     # ========================================
-    # SNOW SURFACE TEMPERATURE (TSS_mod)
-    # Priority: VIIRS LST (direct measurement) > SNODAS > Calculated
+    # 5. DIRECT MEASUREMENTS USED WHEN AVAILABLE
+    # Surface temperature, albedo and Sentinel-1 wet snow.
+    # Missing values are worked out in derive_snowpack_features.
     # ========================================
     
     tss_value = None
     tss_source = None
     
-    # Priority 1: VIIRS Land Surface Temperature (direct 750m measurement!)
+    # Priority 1: VIIRS land surface temperature (750 m)
     if viirs_lst.get('available'):
         # Use day or night LST based on current time
         current_hour = datetime.now().hour
@@ -3154,7 +2825,92 @@ def process_satellite_data(satellite_data, elevation=1500):
         tss_value = snodas['snow_temp_c']
         tss_source = 'SNODAS (1km snow temperature)'
     
-    # Priority 3: Calculate from energy balance
+    pressure = 101325
+    if weather and 'current' in weather:
+        pressure = (weather['current'].get('surface_pressure', 1013) or 1013) * 100
+    
+    albedo = None
+    albedo_source = None
+    
+    # Priority 1: MODIS albedo (MCD43A3)
+    if modis_albedo.get('available'):
+        # MODIS provides black-sky and white-sky albedo
+        if modis_albedo.get('albedo') is not None:
+            albedo = modis_albedo['albedo']
+            albedo_source = 'MODIS MCD43A3 (500m direct)'
+        elif modis_albedo.get('white_sky_albedo') is not None:
+            # Diffuse conditions approximation
+            albedo = modis_albedo['white_sky_albedo']
+            albedo_source = 'MODIS MCD43A3 white-sky'
+    
+    sar_indicator = None
+    if sentinel1_sar.get('available') and sentinel1_sar.get('wet_snow_indicator') is not None:
+        sar_indicator = sentinel1_sar['wet_snow_indicator']
+    
+    # Count hours above 0°C in last 24h
+    hours_above_zero = 0
+    if weather and 'hourly' in weather:
+        temps = weather['hourly'].get('temperature_2m', [])[-24:]
+        hours_above_zero = sum(1 for t in temps if t and t > 0)
+    elif era5.get('available') and era5.get('temperature_2m'):
+        temps = era5['temperature_2m'][-24:]
+        hours_above_zero = sum(1 for t in temps if t and t > 0)
+    
+    # Hourly temperatures for the 1 to 3 day trends
+    temp_history = []
+    if era5.get('available') and era5.get('temperature_2m'):
+        temp_history = era5['temperature_2m']
+    elif weather and 'hourly' in weather:
+        temp_history = weather['hourly'].get('temperature_2m', [])
+    
+    derive_snowpack_features(
+        inputs, data_sources_used,
+        wind_speed=wind_speed,
+        rel_humidity=rel_humidity,
+        pressure=pressure,
+        hours_above_zero=hours_above_zero,
+        temp_history=temp_history,
+        tss_value=tss_value,
+        tss_source=tss_source,
+        albedo=albedo,
+        albedo_source=albedo_source,
+        sar_indicator=sar_indicator,
+    )
+    
+    return inputs, data_sources_used
+
+
+SIGMA = 5.67e-8  # Stefan-Boltzmann constant
+
+# Daily total in MJ/m² to mean flux in W/m²
+MJ_PER_DAY_TO_W = 1e6 / 86400
+
+
+def open_meteo_wind_ms(units, value):
+    """Open-Meteo wind in m/s. It sends km/h unless the request asked for m/s."""
+    if value is None:
+        return None
+    unit = (units or {}).get('wind_speed_10m', 'km/h')
+    return value / 3.6 if unit == 'km/h' else value
+
+
+def incoming_longwave(air_temp_c, rel_humidity):
+    """Incoming longwave radiation (W/m²) from air temperature and relative humidity."""
+    temp_k = air_temp_c + 273.15
+    emissivity_sky = 0.7 + 0.003 * rel_humidity  # Approximation
+    return emissivity_sky * SIGMA * (temp_k ** 4)
+
+
+def derive_snowpack_features(inputs, data_sources_used, *, wind_speed, rel_humidity, pressure,
+                             hours_above_zero, temp_history, tss_value=None, tss_source=None,
+                             albedo=None, albedo_source=None, sar_indicator=None):
+    """Work out the model features that follow from the base weather and snow values:"""
+    sigma = SIGMA
+    
+    # ========================================
+    # SNOW SURFACE TEMPERATURE (TSS_mod)
+    # Measured value if one was given, otherwise energy balance
+    # ========================================
     if tss_value is None:
         tss_value = calculate_snow_surface_temperature(
             inputs['TA'], 
@@ -3173,13 +2929,9 @@ def process_satellite_data(satellite_data, elevation=1500):
     data_sources_used.append(('OLWR', 'Calculated (Stefan-Boltzmann)'))
     
     # ========================================
-    # 5. HEAT FLUXES (Qs, Ql)
+    # HEAT FLUXES (Qs, Ql)
     # Calculated using bulk aerodynamic formulas
     # ========================================
-    
-    pressure = 101325
-    if weather and 'current' in weather:
-        pressure = (weather['current'].get('surface_pressure', 1013) or 1013) * 100
     
     inputs['Qs'] = calculate_sensible_heat_flux(
         inputs['TA'],
@@ -3201,29 +2953,14 @@ def process_satellite_data(satellite_data, elevation=1500):
     
     # ========================================
     # ALBEDO & ABSORBED SHORTWAVE (Qw)
-    # Priority: MODIS Albedo (direct measurement) > Temperature-based estimate
+    # Measured albedo if given, otherwise estimated
     # ========================================
     
-    albedo = None
-    albedo_source = None
-    
-    # Priority 1: MODIS Albedo product (MCD43A3) - direct measurement!
-    if modis_albedo.get('available'):
-        # MODIS provides black-sky and white-sky albedo
-        if modis_albedo.get('albedo') is not None:
-            albedo = modis_albedo['albedo']
-            albedo_source = 'MODIS MCD43A3 (500m direct)'
-        elif modis_albedo.get('white_sky_albedo') is not None:
-            # Diffuse conditions approximation
-            albedo = modis_albedo['white_sky_albedo']
-            albedo_source = 'MODIS MCD43A3 white-sky'
-    
-    # Priority 2: Estimate from snow condition
     if albedo is None:
         # Wet snow detection from Sentinel-1 SAR
         wet_snow_detected = False
-        if sentinel1_sar.get('available') and sentinel1_sar.get('wet_snow_indicator'):
-            wet_snow_detected = sentinel1_sar['wet_snow_indicator'] > 0.5
+        if sar_indicator:
+            wet_snow_detected = sar_indicator > 0.5
             data_sources_used.append(('wet_snow_detection', 'Sentinel-1 SAR'))
         
         # Temperature-based albedo estimation
@@ -3248,28 +2985,16 @@ def process_satellite_data(satellite_data, elevation=1500):
     data_sources_used.append(('Qw_daily', f'Calculated (albedo={albedo:.2f})'))
     
     # ========================================
-    # 6. LIQUID WATER CONTENT
-    # Sources: Sentinel-1 SAR wet snow detection + temperature-based model
-    # SAR is the BEST remote sensing method for detecting wet snow!
+    # LIQUID WATER CONTENT
+    # Temperature model, raised when Sentinel-1 sees wet snow
     # ========================================
     
-    # Check for Sentinel-1 SAR wet snow detection
     sar_wet_snow = False
     sar_wet_snow_confidence = 0
-    if sentinel1_sar.get('available'):
-        if sentinel1_sar.get('wet_snow_indicator') is not None:
-            sar_wet_snow = sentinel1_sar['wet_snow_indicator'] > 0.3
-            sar_wet_snow_confidence = sentinel1_sar.get('wet_snow_indicator', 0)
-            data_sources_used.append(('SAR_wet_snow', f'Sentinel-1 SAR (confidence: {sar_wet_snow_confidence:.1%})'))
-    
-    # Count hours above 0°C in last 24h
-    hours_above_zero = 0
-    if weather and 'hourly' in weather:
-        temps = weather['hourly'].get('temperature_2m', [])[-24:]
-        hours_above_zero = sum(1 for t in temps if t and t > 0)
-    elif era5.get('available') and era5.get('temperature_2m'):
-        temps = era5['temperature_2m'][-24:]
-        hours_above_zero = sum(1 for t in temps if t and t > 0)
+    if sar_indicator is not None:
+        sar_wet_snow = sar_indicator > 0.3
+        sar_wet_snow_confidence = sar_indicator
+        data_sources_used.append(('SAR_wet_snow', f'Sentinel-1 SAR (confidence: {sar_wet_snow_confidence:.1%})'))
     
     water, mean_lwc, max_lwc, std_lwc = calculate_liquid_water_content(
         inputs['TA'],
@@ -3278,7 +3003,7 @@ def process_satellite_data(satellite_data, elevation=1500):
         hours_above_zero
     )
     
-    # Adjust LWC if SAR detects wet snow but temp-based model doesn't
+    # Raise LWC if SAR sees wet snow and the model doesn't
     if sar_wet_snow and water < 5:
         # SAR detected wet snow - increase LWC estimate
         water = max(water, 10 * sar_wet_snow_confidence)
@@ -3293,12 +3018,6 @@ def process_satellite_data(satellite_data, elevation=1500):
     data_sources_used.append(('LWC', 'Calculated (Degree-Day + Radiation + SAR)'))
     
     # LWC changes based on temperature trends
-    temp_history = []
-    if era5.get('available') and era5.get('temperature_2m'):
-        temp_history = era5['temperature_2m']
-    elif weather and 'hourly' in weather:
-        temp_history = weather['hourly'].get('temperature_2m', [])
-    
     if len(temp_history) >= 72:
         temp_trend_1d = temp_history[-1] - temp_history[-25] if temp_history[-25] else 0
         temp_trend_2d = temp_history[-1] - temp_history[-49] if temp_history[-49] else 0
@@ -3326,7 +3045,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     data_sources_used.append(('wetness_dist', 'Calculated'))
     
     # ========================================
-    # 7. STABILITY INDEX (S5)
+    # STABILITY INDEX (S5)
     # ========================================
     
     new_snow_24h = inputs['max_height_1_diff'] if inputs['max_height_1_diff'] > 0 else 0
@@ -3344,7 +3063,7 @@ def process_satellite_data(satellite_data, elevation=1500):
     inputs['S5_daily'] = -0.2 if temp_trend_1d > 3 else 0.1 if temp_trend_1d < -3 else 0
     data_sources_used.append(('S5', 'Calculated (Multi-factor)'))
     
-    return inputs, data_sources_used
+    return inputs
 
 
 # ============================================
@@ -3365,10 +3084,7 @@ def get_opposite_direction(degrees):
 
 
 def calculate_aspect_from_coords(lat, lon, neighbor_lat, neighbor_lon):
-    """
-    Estimate slope aspect based on elevation difference with neighbors.
-    Returns aspect in degrees (0=N, 90=E, 180=S, 270=W).
-    """
+    """Estimate slope aspect based on elevation difference with neighbors."""
     # Get elevations
     center_elev = get_elevation(lat, lon)
     neighbor_elev = get_elevation(neighbor_lat, neighbor_lon)
@@ -3391,22 +3107,7 @@ def calculate_aspect_from_coords(lat, lon, neighbor_lat, neighbor_lon):
 
 
 def analyze_wind_loading(lat, lon, wind_direction, wind_speed):
-    """
-    Analyze wind loading risk for a location based on wind and terrain.
-    
-    Wind loading creates dangerous conditions when:
-    - Wind transports snow to leeward (downwind) slopes
-    - Cross-loaded slopes (perpendicular to wind) also accumulate snow
-    - Windward slopes are typically scoured and safer
-    
-    Args:
-        lat, lon: Location coordinates
-        wind_direction: Wind direction in degrees (where wind is coming FROM)
-        wind_speed: Wind speed in m/s
-    
-    Returns:
-        Dictionary with wind loading analysis
-    """
+    """Analyze wind loading risk for a location based on wind and terrain."""
     result = {
         'wind_direction': wind_direction,
         'wind_direction_cardinal': get_cardinal_direction(wind_direction),
@@ -3420,7 +3121,7 @@ def analyze_wind_loading(lat, lon, wind_direction, wind_speed):
         'recommendations': []
     }
     
-    # Wind loading only significant above ~5 m/s (moderate breeze)
+    # Wind loading only matters above about 5 m/s
     if wind_speed < 5:
         result['loading_risk'] = 'LOW'
         result['loading_score'] = 0.1
@@ -3437,7 +3138,7 @@ def analyze_wind_loading(lat, lon, wind_direction, wind_speed):
         aspect = (leeward + offset) % 360
         leeward_aspects.append(aspect)
     
-    # Cross-loaded slopes (perpendicular to wind) - MODERATE RISK
+    # Cross-loaded slopes: moderate risk
     cross_load_left = (wind_direction + 90) % 360
     cross_load_right = (wind_direction - 90) % 360
     cross_aspects = []
@@ -3499,11 +3200,7 @@ def analyze_wind_loading(lat, lon, wind_direction, wind_speed):
 
 
 def fetch_wind_data_for_analysis(lat, lon):
-    """
-    Fetch current and recent wind data for wind loading analysis.
-    
-    Returns wind direction, speed, and recent wind history.
-    """
+    """Fetch current and recent wind data for wind loading analysis."""
     wind_data = {
         'current_direction': None,
         'current_speed': None,
@@ -3524,6 +3221,7 @@ def fetch_wind_data_for_analysis(lat, lon):
             'longitude': lon,
             'current': ['wind_speed_10m', 'wind_direction_10m', 'wind_gusts_10m'],
             'hourly': ['wind_speed_10m', 'wind_direction_10m', 'wind_gusts_10m'],
+            'wind_speed_unit': 'ms',   # m/s here, the API's default is km/h
             'past_hours': 24,
             'forecast_days': 1,
             'timezone': 'auto'
@@ -3584,11 +3282,7 @@ def fetch_wind_data_for_analysis(lat, lon):
 
 
 def create_wind_loading_overlay(lat, lon, wind_analysis, radius_km=5):
-    """
-    Create map markers/polygons showing wind loading zones around a point.
-    
-    Returns a list of folium objects to add to a map.
-    """
+    """Create map markers/polygons showing wind loading zones around a point."""
     overlays = []
     
     if not wind_analysis or wind_analysis['loading_risk'] == 'LOW':
@@ -3671,7 +3365,7 @@ def create_wind_loading_overlay(lat, lon, wind_analysis, radius_km=5):
         color='#1f2937',
         weight=4,
         opacity=0.8,
-        popup=f"Wind Direction: {wind_analysis['wind_direction_cardinal']} ({wind_analysis['wind_direction']}°)<br>Speed: {wind_analysis['wind_speed']:.1f} m/s"
+        popup=f"Wind Direction: {wind_analysis['wind_direction_cardinal']} ({wind_analysis['wind_direction']}°)<br>Speed: {format_speed(wind_analysis['wind_speed'], 'wind')}"
     )
     overlays.append(('Wind Direction', wind_arrow))
     
@@ -3679,11 +3373,7 @@ def create_wind_loading_overlay(lat, lon, wind_analysis, radius_km=5):
 
 
 def get_wind_loading_for_route(route_analysis, wind_data):
-    """
-    Analyze wind loading risk for each segment of a route.
-    
-    Returns enhanced route analysis with wind loading information.
-    """
+    """Analyze wind loading risk for each segment of a route."""
     if not wind_data.get('available') or not route_analysis:
         return route_analysis
     
@@ -3701,7 +3391,7 @@ def get_wind_loading_for_route(route_analysis, wind_data):
     route_analysis['wind_loading'] = wind_analysis
     
     # Estimate which waypoints are on wind-loaded slopes
-    # This is a simplified estimation based on route direction changes
+    # Simplified estimate from route direction changes
     waypoints = route_analysis.get('waypoint_risks', [])
     
     for i, wp in enumerate(waypoints):
@@ -3759,16 +3449,7 @@ def get_wind_loading_for_route(route_analysis, wind_data):
 # ============================================
 
 def interpolate_route_waypoints(waypoints, max_distance_km=2.0):
-    """
-    Interpolate additional waypoints along a route to ensure adequate coverage.
-    
-    Args:
-        waypoints: List of (lat, lon) tuples
-        max_distance_km: Maximum distance between waypoints
-    
-    Returns:
-        List of interpolated waypoints
-    """
+    """Interpolate additional waypoints along a route to ensure adequate coverage."""
     if len(waypoints) < 2:
         return waypoints
     
@@ -3803,20 +3484,7 @@ def interpolate_route_waypoints(waypoints, max_distance_km=2.0):
 
 
 def analyze_route_risk(waypoints, progress_callback=None):
-    """
-    Analyze avalanche risk along a route with multiple waypoints.
-    Uses parallel fetching to analyze multiple points simultaneously.
-    
-    Args:
-        waypoints: List of (lat, lon) tuples defining the route
-        progress_callback: Optional callback for progress updates
-    
-    Returns:
-        Dictionary containing:
-        - waypoint_risks: Risk assessment for each waypoint
-        - route_summary: Overall route risk summary
-        - highest_risk_segment: Most dangerous section
-    """
+    """Analyze avalanche risk along a route with multiple waypoints."""
     if not waypoints or len(waypoints) < 2:
         return None
     
@@ -3853,7 +3521,8 @@ def analyze_route_risk(waypoints, progress_callback=None):
                 current = weather['current']
                 temp = current.get('temperature_2m', 0) or 0
                 snow_depth = (current.get('snow_depth', 0) or 0) / 100  # Convert to meters
-                wind_speed = current.get('wind_speed_10m', 0) or 0
+                # m/s, as the thresholds below expect
+                wind_speed = open_meteo_wind_ms(weather.get('current_units'), current.get('wind_speed_10m', 0)) or 0
             
             if weather and 'daily' in weather:
                 daily = weather['daily']
@@ -3866,10 +3535,10 @@ def analyze_route_risk(waypoints, progress_callback=None):
             # Temperature factor (warming = risk increase)
             if temp > 0:
                 risk_score += 0.2
-                risk_factors.append(f"Above freezing ({temp:.1f}°C)")
+                risk_factors.append(f"Above freezing ({format_temp(temp)})")
             elif -5 < temp <= 0:
                 risk_score += 0.1
-                risk_factors.append(f"Near freezing ({temp:.1f}°C)")
+                risk_factors.append(f"Near freezing ({format_temp(temp)})")
             
             # Elevation factor (higher = more risk)
             if elevation > 3000:
@@ -3882,10 +3551,10 @@ def analyze_route_risk(waypoints, progress_callback=None):
             # Wind factor
             if wind_speed > 15:
                 risk_score += 0.2
-                risk_factors.append(f"Strong wind ({wind_speed:.1f} m/s)")
+                risk_factors.append(f"Strong wind ({format_speed(wind_speed, 'wind')})")
             elif wind_speed > 8:
                 risk_score += 0.1
-                risk_factors.append(f"Moderate wind ({wind_speed:.1f} m/s)")
+                risk_factors.append(f"Moderate wind ({format_speed(wind_speed, 'wind')})")
             
             # Recent precipitation factor
             if precip > 20:
@@ -4009,16 +3678,7 @@ def analyze_route_risk(waypoints, progress_callback=None):
 
 
 def create_route_map(route_analysis, center_lat=None, center_lon=None):
-    """
-    Create a folium map showing the analyzed route with risk coloring.
-    
-    Args:
-        route_analysis: Results from analyze_route_risk()
-        center_lat, center_lon: Optional center coordinates
-    
-    Returns:
-        Folium map object
-    """
+    """Create a folium map showing the analyzed route with risk coloring."""
     if not route_analysis or not route_analysis.get('waypoint_risks'):
         return None
     
@@ -4077,7 +3737,7 @@ def create_route_map(route_analysis, center_lat=None, center_lon=None):
     start = waypoints[0]
     folium.Marker(
         [start['lat'], start['lon']],
-        popup=f"<b>Start</b><br>Elevation: {start.get('elevation', 'N/A')}m<br>Risk: {start.get('risk_level', 'N/A')}",
+        popup=f"<b>Start</b><br>Elevation: {fmt_elev(start.get('elevation'))}<br>Risk: {start.get('risk_level', 'N/A')}",
         icon=folium.Icon(color='green', icon='play')
     ).add_to(m)
     
@@ -4085,7 +3745,7 @@ def create_route_map(route_analysis, center_lat=None, center_lon=None):
     end = waypoints[-1]
     folium.Marker(
         [end['lat'], end['lon']],
-        popup=f"<b>End</b><br>Elevation: {end.get('elevation', 'N/A')}m<br>Risk: {end.get('risk_level', 'N/A')}",
+        popup=f"<b>End</b><br>Elevation: {fmt_elev(end.get('elevation'))}<br>Risk: {end.get('risk_level', 'N/A')}",
         icon=folium.Icon(color='blue', icon='stop')
     ).add_to(m)
     
@@ -4119,12 +3779,7 @@ def create_route_map(route_analysis, center_lat=None, center_lon=None):
 # ============================================
 
 def get_source_verification_links(lat, lon):
-    """
-    Generate verification links for each data source where users can
-    check the raw data by entering coordinates.
-    
-    Returns a dictionary of source names to their verification URLs and info.
-    """
+    """Generate verification links for each data source where users can"""
     # Format coordinates for various URL patterns
     lat_str = f"{lat:.4f}"
     lon_str = f"{lon:.4f}"
@@ -4270,7 +3925,7 @@ def get_source_verification_links(lat, lon):
         'Open-Elevation API': {
             'url': f"https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}",
             'api_url': f"https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}",
-            'description': 'Elevation data from ASTER/SRTM DEMs',
+            'description': 'Copernicus GLO-90 elevation (90 m), used for elevation, slope and aspect at the point',
             'how_to_verify': 'Direct API call returns elevation in meters'
         },
         'GPM Precipitation': {
@@ -4303,20 +3958,13 @@ def get_source_verification_links(lat, lon):
 
 
 def display_source_verification_section(lat, lon, data_quality=None):
-    """
-    Display a verification section with clickable links to each data source.
-    
-    Args:
-        lat: Latitude of the assessed location
-        lon: Longitude of the assessed location
-        data_quality: Optional dict of source status from fetch_all_satellite_data
-    """
+    """Display a verification section with clickable links to each data source."""
     links = get_source_verification_links(lat, lon)
     
     st.markdown(f"""
     <div style="background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 12px; 
                 padding: 1rem; margin-bottom: 1rem;">
-        <strong style="color: #0369a1; font-size: 1.1rem;">🔍 Verify Data Sources</strong><br>
+        <strong style="color: #0369a1; font-size: 1.1rem;">Verify Data Sources</strong><br>
         <span style="font-size: 0.9rem; color: #0c4a6e;">
             Location: <strong>{lat:.4f}°N, {lon:.4f}°E</strong><br>
             Click any link below to verify the source data at your exact coordinates.
@@ -4326,20 +3974,20 @@ def display_source_verification_section(lat, lon, data_quality=None):
     
     # Group sources by category
     categories = {
-        '🛰️ Satellite Data': [
+        'Satellite Data': [
             'Open-Meteo (Real-time)', 'ERA5 Reanalysis', 'NASA Earthdata (MODIS/VIIRS)',
             'NASA GIBS (Snow Cover)', 'NASA POWER (GOES/CERES)', 'Sentinel (Copernicus)',
             'NSIDC Snow Products'
         ],
-        '❄️ Advanced Snow Products': [
+        'Advanced Snow Products': [
             'SNODAS (US Snow)', 'AMSR2 Microwave SWE', 'MODIS Albedo', 'VIIRS Surface Temp',
             'Sentinel-1 SAR', 'GlobSnow SWE', 'ICESat-2 Altimetry', 'Copernicus Snow',
             'GRACE Water Storage'
         ],
-        '📡 Weather Stations': [
+        'Weather Stations': [
             'SNOTEL (Western US)', 'MesoWest Stations', 'WMO Official Stations'
         ],
-        '🔬 Models & Analysis': [
+        'Models & Analysis': [
             'Multi-Model Ensemble', 'ECMWF Ensemble', 'Open-Elevation API', 
             'GPM Precipitation', 'SMAP Soil Moisture', 'Landsat Snow Cover', 'Avalanche Regions'
         ]
@@ -4358,18 +4006,18 @@ def display_source_verification_section(lat, lon, data_quality=None):
                 how_to_verify = source.get('how_to_verify', '')
                 
                 # Check status if available
-                status_icon = "⚪"
+                status_icon = ''
                 status_text = ""
                 if data_quality and source_name in data_quality:
                     status = data_quality[source_name]
                     if status == 'success':
-                        status_icon = "🟢"
+                        status_icon = '<span style="display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: #10b981; margin-right: 0.35rem; vertical-align: middle;"></span>'
                         status_text = "Data retrieved"
                     elif status == 'partial':
-                        status_icon = "🟡"
+                        status_icon = '<span style="display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: #eab308; margin-right: 0.35rem; vertical-align: middle;"></span>'
                         status_text = "Partial data"
                     else:
-                        status_icon = "🔴"
+                        status_icon = '<span style="display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: #ef4444; margin-right: 0.35rem; vertical-align: middle;"></span>'
                         status_text = "No data"
                 
                 # Check coverage if applicable
@@ -4378,7 +4026,7 @@ def display_source_verification_section(lat, lon, data_quality=None):
                 if coverage_check:
                     in_coverage = coverage_check(lat, lon)
                     if not in_coverage:
-                        status_icon = "⚫"
+                        status_icon = '<span style="display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: #334155; margin-right: 0.35rem; vertical-align: middle;"></span>'
                         status_text = "Outside coverage area"
                 
                 api_link_html = ''
@@ -4386,7 +4034,7 @@ def display_source_verification_section(lat, lon, data_quality=None):
                     api_link_html = f'''<a href="{api_url}" target="_blank" style="text-decoration: none;">
                             <span style="background: #10b981; color: white; padding: 0.25rem 0.75rem; 
                                         border-radius: 4px; font-size: 0.75rem; display: inline-block;">
-                                📡 Direct API Call
+                                Direct API Call
                             </span>
                         </a>'''
                 
@@ -4403,7 +4051,7 @@ def display_source_verification_section(lat, lon, data_quality=None):
                                 {description}
                             </div>
                             <div style="font-size: 0.75rem; color: #94a3b8; font-style: italic;">
-                                💡 {how_to_verify}
+                                {how_to_verify}
                             </div>
                         </div>
                     </div>
@@ -4411,7 +4059,7 @@ def display_source_verification_section(lat, lon, data_quality=None):
                         <a href="{url}" target="_blank" style="text-decoration: none;">
                             <span style="background: #3b82f6; color: white; padding: 0.25rem 0.75rem; 
                                         border-radius: 4px; font-size: 0.75rem; display: inline-block;">
-                                🔗 Open Website
+                                Open Website
                             </span>
                         </a>
                         {api_link_html}
@@ -4421,7 +4069,7 @@ def display_source_verification_section(lat, lon, data_quality=None):
     
     # Add copy-paste coordinate box
     st.markdown("---")
-    st.markdown("**📋 Quick Copy - Enter these coordinates on any data source:**")
+    st.markdown("**Quick Copy - Enter these coordinates on any data source:**")
     
     col1, col2, col3 = st.columns([2, 2, 1])
     with col1:
@@ -4435,18 +4083,7 @@ def display_source_verification_section(lat, lon, data_quality=None):
 
 
 def get_verification_link_for_source(source_name, lat, lon):
-    """
-    Get a verification link for a specific data source name.
-    Maps the source names used in data_sources to their verification URLs.
-    
-    Args:
-        source_name: The name of the data source (e.g., 'Open-Meteo', 'ERA5', 'SNOTEL')
-        lat: Latitude
-        lon: Longitude
-    
-    Returns:
-        dict with 'url', 'api_url', or None if no link available
-    """
+    """Get a verification link for a specific data source name."""
     date_today = datetime.now().strftime('%Y-%m-%d')
     date_yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
     
@@ -4572,34 +4209,31 @@ def get_verification_link_for_source(source_name, lat, lon):
 
 
 def render_data_with_verification(param_name, value, formatted_value, source_name, lat, lon, unit_label=""):
-    """
-    Render a data value with its source and verification link.
-    Returns HTML string for the metric display.
-    """
+    """Render a data value with its source and verification link."""
     link_info = get_verification_link_for_source(source_name, lat, lon)
     
-    # Check if this is a calculated/derived value (no external verification)
+    # Is this a calculated value with no external check?
     is_calculated = any(x in source_name.lower() for x in ['calculated', 'derived', 'estimated', 'physics', 'default', 'system'])
     
     if link_info and not is_calculated:
         url = link_info.get('url', '#')
         api_url = link_info.get('api_url')
         
-        link_html = f'<a href="{url}" target="_blank" style="color: #3b82f6; text-decoration: none; font-size: 0.7rem;">🔗 Verify</a>'
+        link_html = f'<a href="{url}" target="_blank" style="color: #3b82f6; text-decoration: none; font-size: 0.7rem;">Verify</a>'
         if api_url:
-            link_html += f' <a href="{api_url}" target="_blank" style="color: #10b981; text-decoration: none; font-size: 0.7rem;">📡 API</a>'
+            link_html += f' <a href="{api_url}" target="_blank" style="color: #10b981; text-decoration: none; font-size: 0.7rem;">API</a>'
         
         return f"""
         <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.5rem; margin: 0.25rem 0;">
             <div style="font-size: 0.75rem; color: #64748b; margin-bottom: 0.25rem;">{param_name}</div>
             <div style="font-size: 1.25rem; font-weight: 600; color: #1e293b;">{formatted_value}</div>
             <div style="font-size: 0.7rem; color: #94a3b8; margin-top: 0.25rem;">
-                📡 {source_name} {link_html}
+                {source_name} {link_html}
             </div>
         </div>
         """
     else:
-        icon = "🔬" if is_calculated else "📡"
+        icon = "Calculated:" if is_calculated else "Source:"
         return f"""
         <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.5rem; margin: 0.25rem 0;">
             <div style="font-size: 0.75rem; color: #64748b; margin-bottom: 0.25rem;">{param_name}</div>
@@ -4610,195 +4244,480 @@ def render_data_with_verification(param_name, value, formatted_value, source_nam
 
 
 # ============================================
-# 7-DAY AVALANCHE RISK FORECAST
+# NEURAL NETWORK: LOADING AND PREDICTION
 # ============================================
+# The main assessment and every forecast day go through predict_avalanche().
 
-@st.cache_data(ttl=600)  # Cache for 10 minutes to avoid rate limiting
-def fetch_7day_forecast(lat, lon, current_snow_depth=0, current_risk_score=None):
-    """Fetch 7-day weather forecast data from Open-Meteo for avalanche risk prediction.
+_MODEL_LOCK = threading.Lock()
+
+
+def read_decision_threshold(threshold_path):
+    """Decision threshold saved with the model (0.5 if the file is missing)."""
+    optimal_threshold = 0.5
+    if os.path.exists(threshold_path):
+        with open(threshold_path, 'r') as f:
+            content = f.read().strip()
+            # Handle both single value and key=value formats
+            if '=' in content:
+                for line in content.split('\n'):
+                    if '=' in line:
+                        key, val = line.strip().split('=')
+                        if key.strip() == 'balanced' or key.strip() == 'default':
+                            optimal_threshold = float(val)
+                            break
+            else:
+                optimal_threshold = float(content)
+    return optimal_threshold
+
+
+@st.cache_resource(show_spinner=False)
+def load_avalanche_model():
+    """Load the OptimizedSafetyPINN, its exported scaler and KNN imputer, and the threshold."""
+    if not TF_AVAILABLE:
+        raise ImportError("TensorFlow not available")
+    weights_path = MODELS_DIR / "model_reduced_weights.weights.h5"
+    config_path = MODELS_DIR / "model_reduced_config.json"
+    scaler_path = MODELS_DIR / "scaler_reduced.joblib"
+    imputer_path = MODELS_DIR / "imputer_reduced.joblib"
+    for p in (weights_path, config_path, scaler_path, imputer_path):
+        if not p.exists():
+            raise FileNotFoundError(f"Model file missing: {p.name}")
     
-    Args:
-        lat: Latitude
-        lon: Longitude  
-        current_snow_depth: Current snow depth in meters (from assessment)
-        current_risk_score: ML model's risk score for today (to use for day 1 instead of heuristic)
-    """
+    with open(config_path, 'r') as f:
+        model_config = json.load(f)
+    
+    feature_names = model_config.get('feature_names', features_for_input)
+    phys_indices = model_config.get('phys_indices', {
+        'ISWR': None, 'ILWR': None, 'OLWR': None, 'Qs': None, 'Ql': None
+    })
+    
+    model = OptimizedSafetyPINN(
+        phys_idx=phys_indices,
+        input_dim=len(feature_names),
+        focal_alpha=model_config.get('focal_alpha', 0.90),
+        focal_gamma=model_config.get('focal_gamma', 3.0),
+        f2_weight=model_config.get('f2_weight', 2.5),
+        recall_weight=model_config.get('recall_weight', 1.0),
+        dropout_rate=model_config.get('dropout_rate', 0.25),
+        beta=model_config.get('beta', 2.5),
+        phys_warmup_epochs=model_config.get('phys_warmup_epochs', 15),
+        max_phys_weight=model_config.get('max_phys_weight', 0.08),
+        phys_data_weight=model_config.get('phys_data_weight', 0.05)
+    )
+    # Call the model once to build it, then load the weights
+    _ = model(tf.zeros((1, len(feature_names))))
+    model.load_weights(str(weights_path))
+    
+    print("Loaded the avalanche model with its exported scaler and KNN imputer")
+    return {
+        'model': model,
+        'scaler': joblib.load(scaler_path),
+        'imputer': joblib.load(imputer_path),
+        'feature_names': feature_names,
+        'threshold': read_decision_threshold(str(MODELS_DIR / "threshold_reduced.txt")),
+    }
+
+
+# App units to the network's units (cm of snow, mm of rain an hour)
+MODEL_UNITS = {'max_height': 100, 'max_height_1_diff': 100, 'max_height_2_diff': 100, 'max_height_3_diff': 100,
+               'MS_Rain_daily': 1 / 24}
+
+
+def _feature_value(inputs, name):
+    val = inputs.get(name)
+    if val is None:
+        return np.nan
+    try:
+        val = float(val)
+    except (TypeError, ValueError):
+        return np.nan
+    return val * MODEL_UNITS.get(name, 1)
+
+
+def predict_avalanche(input_rows):
+    """Run the network on one or more feature dictionaries."""
+    bundle = load_avalanche_model()
+    feature_names = bundle['feature_names']
+    scaler = bundle['scaler']
+    
+    raw = np.array([[_feature_value(row, f) for f in feature_names] for row in input_rows], dtype=float)
+    provided = ~np.isnan(raw)
+    scaled = raw.copy()
+    scaled[provided] = ((raw - scaler.mean_) / scaler.scale_)[provided]
+    
+    imputed = bundle['imputer'].transform(scaled)
+    imputed_original = scaler.inverse_transform(imputed)
+    
+    with _MODEL_LOCK:
+        aval_pred, _phys_pred = bundle['model'](tf.constant(imputed, dtype=tf.float32), training=False)
+    probabilities = [float(p) for p in np.asarray(aval_pred).reshape(-1)]
+    
+    imputation = []
+    for r in range(len(input_rows)):
+        knn_imputed_values = {}
+        original_values = {}
+        for idx, col in enumerate(feature_names):
+            if provided[r, idx]:
+                original_values[col] = raw[r, idx]
+            else:
+                knn_imputed_values[col] = imputed_original[r, idx]
+        imputation.append({
+            'features_imputed': int((~provided[r]).sum()),
+            'total_features': len(feature_names),
+            'features_from_satellite': int(provided[r].sum()),
+            'knn_imputed_values': knn_imputed_values,
+            'original_values': original_values,
+            'feature_names': feature_names,
+        })
+    
+    return {'probabilities': probabilities, 'threshold': bundle['threshold'], 'imputation': imputation}
+
+
+@st.cache_resource(show_spinner=False)
+def load_satellite_model():
+    return satmodel.Network(MODELS_DIR)
+
+
+@st.cache_data(ttl=1800, max_entries=200, show_spinner=False)
+def satellite_assessment(lat, lon):
+    found = satmodel.look_up(lat, lon)
+    days = satmodel.assess(load_satellite_model(), found)
+    if not days:
+        raise RuntimeError('no weather data for this point')
+    dates = {k: [str(d) for d in found[k]['dates']] for k in ('modis', 'radar') if found.get(k)}
+    return {'days': days, 'dates': dates, 'missing': found['missing']}
+
+
+def advice_probability(results):
+    """The advice cut-offs assume HIGH starts at 0.84, so scale to that whatever the model's own threshold is."""
+    return min(results.get('avalanche_probability', 0) * 0.84 / (results.get('threshold') or 0.84), 1.0)
+
+
+def classify_risk(probability, snow_depth, threshold):
+    """Risk level from the network's probability, as used for today and every forecast day."""
+    if snow_depth is None or snow_depth <= 0:
+        return 'NONE', 'risk-none', 'No snow cover detected'
+    if probability >= threshold:
+        # Probability at or above the threshold means HIGH risk
+        return 'HIGH', 'risk-high', 'Wet-snow avalanches likely'
+    if probability >= threshold * 0.7:
+        # Probability within 70-100% of threshold = MODERATE risk
+        return 'MODERATE', 'risk-medium', 'Wet-snow avalanches possible'
+    return 'LOW', 'risk-low', 'Wet-snow avalanches unlikely'
+
+
+# ============================================
+# 7-DAY AVALANCHE RISK FORECAST (NEURAL NETWORK)
+# ============================================
+# Each forecast day goes through the same network as today.
+# Weather comes from the Open-Meteo forecast. The snowpack carries forward.
+
+FORECAST_DAYS = 7          # today plus six days
+FORECAST_PAST_DAYS = 3     # earlier days, so 1 to 3 day changes can be worked out
+
+# Simple snowpack bookkeeping for the days ahead
+DEGREE_HOUR_MELT_MM = 0.15     # mm of melt per degree-hour above 0 °C
+SNOWPACK_DENSITY = 300.0       # kg/m³, turns melted water into lost depth
+OLD_SNOW_SETTLING = 0.02       # share of the snow depth lost to settling each day
+NEW_SNOW_SETTLING = 0.20       # extra share of yesterday's new snow lost to settling
+SNOW_CM_PER_MM_WATER = 0.7     # Open-Meteo's snowfall: 7 cm of snow per 10 mm of water
+
+# Features that cannot be forecast and keep today's value
+FORECAST_CARRIED_FEATURES = ['profile_time']
+
+
+@st.cache_data(ttl=600, show_spinner=False)  # 10 minutes, to avoid rate limiting
+def fetch_forecast_weather(lat, lon):
+    """Hourly and daily Open-Meteo forecast for the exact point, three days back to six days ahead."""
+    session = get_http_session()
+    params = {
+        'latitude': lat,
+        'longitude': lon,
+        'current': ['temperature_2m'],
+        'hourly': [
+            'temperature_2m',
+            'relative_humidity_2m',
+            'surface_pressure',
+            'wind_speed_10m',
+            'shortwave_radiation',
+            'direct_radiation',
+            'diffuse_radiation',
+            'snowfall',
+            'rain',
+        ],
+        'daily': [
+            'temperature_2m_max',
+            'temperature_2m_min',
+            'precipitation_sum',
+            'rain_sum',
+            'snowfall_sum',
+            'wind_speed_10m_max',
+            'wind_gusts_10m_max',
+            'shortwave_radiation_sum',
+        ],
+        'wind_speed_unit': 'ms',
+        'timezone': 'auto',
+        'past_days': FORECAST_PAST_DAYS,
+        'forecast_days': FORECAST_DAYS,
+    }
+    response = session.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=DEFAULT_TIMEOUT)
+    if response.status_code != 200:
+        error = f"Forecast API returned status {response.status_code}"
+        try:
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get('reason'):
+                error = f"{error}: {payload.get('reason')}"
+        except Exception:
+            pass
+        return {'available': False, 'error': error}
+    data = response.json()
+    data['available'] = True
+    return data
+
+
+def _mean(values):
+    vals = [v for v in values if v is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+def _finite(value, default=0.0):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return default if math.isnan(value) else value
+
+
+def build_forecast_day_features(hourly, day_hours, hour_index, history_end, *, profile_time,
+                                snow_depth, depth_1_ago, depth_2_ago, depth_3_ago, swe, rain_mm):
+    """The 38 model features for one forecast day."""
+    T = hourly.get('temperature_2m', [])
+    RH = hourly.get('relative_humidity_2m', [])
+    P = hourly.get('surface_pressure', [])
+    W = hourly.get('wind_speed_10m', [])
+    SW = hourly.get('shortwave_radiation', [])
+    DIR = hourly.get('direct_radiation', [])
+    DIF = hourly.get('diffuse_radiation', [])
+    
+    day_temps = [T[i] for i in day_hours if T[i] is not None]
+    ta = T[hour_index] if T[hour_index] is not None else _mean(day_temps)
+    if ta is None:
+        return None
+    rh = RH[hour_index] if hour_index < len(RH) and RH[hour_index] is not None else 70
+    wind = W[hour_index] if hour_index < len(W) and W[hour_index] is not None else 5
+    pressure_hpa = P[hour_index] if hour_index < len(P) and P[hour_index] is not None else 1013
+    
+    inputs = {}
+    data_sources_used = []
+    inputs['TA'] = ta
+    inputs['TA_daily'] = _mean(day_temps)
+    inputs['profile_time'] = profile_time
+    
+    # Shortwave: daily means in W/m²
+    inputs['ISWR_daily'] = _mean([SW[i] for i in day_hours]) or 0.0
+    dir_vals = [DIR[i] for i in day_hours if DIR[i]]
+    dif_vals = [DIF[i] for i in day_hours if DIF[i]]
+    inputs['ISWR_dir_daily'] = float(np.mean(dir_vals)) if dir_vals else inputs['ISWR_daily'] * 0.6
+    inputs['ISWR_diff_daily'] = float(np.mean(dif_vals)) if dif_vals else inputs['ISWR_daily'] * 0.4
+    inputs['ISWR_h_daily'] = inputs['ISWR_daily'] * 0.95
+    
+    # Longwave from temperature and humidity
+    inputs['ILWR'] = incoming_longwave(ta, rh)
+    inputs['ILWR_daily'] = _mean([
+        incoming_longwave(T[i], RH[i] if RH[i] is not None else 70) for i in day_hours if T[i] is not None
+    ])
+    
+    # Snowpack carried forward from today
+    inputs['max_height'] = snow_depth
+    inputs['max_height_1_diff'] = snow_depth - depth_1_ago
+    inputs['max_height_2_diff'] = snow_depth - depth_2_ago
+    inputs['max_height_3_diff'] = snow_depth - depth_3_ago
+    inputs['SWE_daily'] = swe
+    inputs['MS_Rain_daily'] = rain_mm
+    
+    hours_above_zero = sum(1 for t in day_temps if t > 0)
+    temp_history = T[:history_end + 1]
+    
+    derive_snowpack_features(
+        inputs, data_sources_used,
+        wind_speed=wind,
+        rel_humidity=rh,
+        pressure=pressure_hpa * 100,
+        hours_above_zero=hours_above_zero,
+        temp_history=temp_history,
+    )
+    return inputs
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def build_model_forecast(lat, lon, today_inputs, today_sources, today_probability, today_risk_level, threshold, satellite_days=None):
+    """Seven-day avalanche risk forecast from the neural network."""
     forecast_data = {
         'available': False,
         'daily': [],
-        'current_snow_depth': current_snow_depth,
-        'current_risk_score': current_risk_score
+        'requested_lat': lat,
+        'requested_lon': lon,
+        'threshold': threshold,
+        'carried_features': list(FORECAST_CARRIED_FEATURES),
     }
-    
     try:
-        session = get_http_session()
-        
-        # Open-Meteo forecast API - free, no API key needed
-        url = "https://api.open-meteo.com/v1/forecast"
-        params = {
-            'latitude': lat,
-            'longitude': lon,
-            'daily': [
-                'temperature_2m_max',
-                'temperature_2m_min', 
-                'precipitation_sum',
-                'snowfall_sum',
-                'wind_speed_10m_max',
-                'wind_gusts_10m_max',
-                'shortwave_radiation_sum'
-            ],
-            'timezone': 'auto',
-            'forecast_days': 7
-        }
-        
-        response = session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
-        
-        if response.status_code == 200:
-            data = response.json()
-            
-            # Store the actual coordinates used by the API for verification
-            forecast_data['api_latitude'] = data.get('latitude', lat)
-            forecast_data['api_longitude'] = data.get('longitude', lon)
-            forecast_data['requested_lat'] = lat
-            forecast_data['requested_lon'] = lon
-            
-            daily = data.get('daily', {})
-            
-            dates = daily.get('time', [])
-            temp_max = daily.get('temperature_2m_max', [])
-            temp_min = daily.get('temperature_2m_min', [])
-            precip = daily.get('precipitation_sum', [])
-            snowfall = daily.get('snowfall_sum', [])
-            wind_max = daily.get('wind_speed_10m_max', [])
-            wind_gust = daily.get('wind_gusts_10m_max', [])
-            radiation = daily.get('shortwave_radiation_sum', [])
-            
-            # Track cumulative snow throughout the forecast
-            # Convert current snow depth from meters to cm for comparison
-            cumulative_snow_cm = (current_snow_depth or 0) * 100
-            
-            for i, date in enumerate(dates):
-                day_snowfall = snowfall[i] if i < len(snowfall) and snowfall[i] is not None else 0
-                
-                day_data = {
-                    'date': date,
-                    'date_formatted': datetime.strptime(date, '%Y-%m-%d').strftime('%a %d'),
-                    'temp_max': temp_max[i] if i < len(temp_max) and temp_max[i] is not None else 0,
-                    'temp_min': temp_min[i] if i < len(temp_min) and temp_min[i] is not None else 0,
-                    'precipitation': precip[i] if i < len(precip) and precip[i] is not None else 0,
-                    'snowfall': day_snowfall,
-                    'wind_max': wind_max[i] if i < len(wind_max) and wind_max[i] is not None else 0,
-                    'wind_gust': wind_gust[i] if i < len(wind_gust) and wind_gust[i] is not None else 0,
-                    'radiation': radiation[i] if i < len(radiation) and radiation[i] is not None else 0
-                }
-                
-                # Add today's snowfall to cumulative (simple model - doesn't account for melt)
-                cumulative_snow_cm += day_snowfall
-                day_data['cumulative_snow_cm'] = cumulative_snow_cm
-                
-                # For day 1 (today), use the ML model's prediction if available
-                # This ensures the forecast matches the current assessment
-                if i == 0 and current_risk_score is not None:
-                    day_data['risk_score'] = current_risk_score
-                    day_data['risk_source'] = 'ml_model'  # Track that this came from ML
-                else:
-                    # Calculate risk score for future days using heuristic
-                    day_data['risk_score'] = calculate_forecast_risk(day_data, cumulative_snow_cm)
-                    day_data['risk_source'] = 'forecast_heuristic'
-                    
-                day_data['risk_level'] = get_risk_level_from_score(day_data['risk_score'])
-                
-                forecast_data['daily'].append(day_data)
-            
-            forecast_data['available'] = True
-        else:
-            forecast_data['error'] = f"Forecast API returned status {response.status_code}"
-            try:
-                error_payload = response.json()
-                if isinstance(error_payload, dict) and error_payload.get('reason'):
-                    forecast_data['error'] = f"{forecast_data['error']}: {error_payload.get('reason')}"
-            except Exception:
-                pass
-            
+        weather = fetch_forecast_weather(lat, lon)
     except Exception as e:
         forecast_data['error'] = str(e)
+        return forecast_data
+    if not weather.get('available'):
+        forecast_data['error'] = weather.get('error', 'Forecast data not available')
+        return forecast_data
     
+    forecast_data['api_latitude'] = weather.get('latitude', lat)
+    forecast_data['api_longitude'] = weather.get('longitude', lon)
+    
+    hourly = weather.get('hourly', {})
+    daily = weather.get('daily', {})
+    hour_times = hourly.get('time', [])
+    dates = daily.get('time', [])
+    if not hour_times or not dates:
+        forecast_data['error'] = 'Forecast data was empty'
+        return forecast_data
+    
+    # Local time, to find today and the matching hour later
+    now_local = (weather.get('current') or {}).get('time') or hour_times[0]
+    today_date = now_local[:10]
+    now_hour = int(now_local[11:13]) if len(now_local) >= 13 else 12
+    today_idx = dates.index(today_date) if today_date in dates else min(FORECAST_PAST_DAYS, len(dates) - 1)
+    
+    def series(key):
+        return daily.get(key, []) or []
+    
+    def daily_val(key, k, default=0.0):
+        vals = series(key)
+        return vals[k] if k < len(vals) and vals[k] is not None else default
+    
+    # Snowpack from today's assessment. Earlier depths follow from its changes.
+    depth_today = max(_finite(today_inputs.get('max_height')), 0.0)
+    depths = [
+        depth_today - _finite(today_inputs.get('max_height_3_diff')),
+        depth_today - _finite(today_inputs.get('max_height_2_diff')),
+        depth_today - _finite(today_inputs.get('max_height_1_diff')),
+        depth_today,
+    ]
+    swe = max(_finite(today_inputs.get('SWE_daily')), 0.0)
+    profile_time = _finite(today_inputs.get('profile_time'), datetime.now().hour)
+    prev_new_snow_m = daily_val('snowfall_sum', today_idx) / 100
+    
+    rows = []
+    days = []
+    for d in range(FORECAST_DAYS):
+        k = today_idx + d
+        if k >= len(dates):
+            break
+        date = dates[k]
+        day = {
+            'date': date,
+            'date_formatted': datetime.strptime(date, '%Y-%m-%d').strftime('%a %d'),
+            'temp_max': daily_val('temperature_2m_max', k),
+            'temp_min': daily_val('temperature_2m_min', k),
+            'precipitation': daily_val('precipitation_sum', k),
+            'rain': daily_val('rain_sum', k),
+            'snowfall': daily_val('snowfall_sum', k),
+            # display in km/h as before; the model features use m/s
+            'wind_max': daily_val('wind_speed_10m_max', k) * 3.6,
+            'wind_gust': daily_val('wind_gusts_10m_max', k) * 3.6,
+            'radiation': daily_val('shortwave_radiation_sum', k),
+        }
+        
+        if d == 0:
+            # Day 1 is the main assessment, unchanged
+            day['snow_depth'] = depth_today
+            day['risk_score'] = today_probability
+            day['risk_level'] = today_risk_level
+            day['risk_source'] = 'model'
+            day['features'] = {f: today_inputs.get(f) for f in features_for_input}
+            days.append(day)
+            continue
+        
+        day_hours = [i for i, t in enumerate(hour_times) if t.startswith(date)]
+        if not day_hours:
+            break
+        hour_index = next((i for i in day_hours if int(hour_times[i][11:13]) == now_hour), day_hours[min(now_hour, len(day_hours) - 1)])
+        temps = hourly.get('temperature_2m', [])
+        
+        # Yesterday's depth, minus settling and melt, plus new snow
+        new_snow_m = day['snowfall'] / 100
+        positive_degree_hours = sum(max(temps[i], 0) for i in day_hours if temps[i] is not None)
+        melt_mm = DEGREE_HOUR_MELT_MM * positive_degree_hours
+        old_depth = depths[-1]
+        settling = OLD_SNOW_SETTLING * old_depth + NEW_SNOW_SETTLING * prev_new_snow_m
+        melt_m = melt_mm / SNOWPACK_DENSITY
+        depth = max(0.0, old_depth - min(settling + melt_m, old_depth) + new_snow_m)
+        swe = max(0.0, swe + day['snowfall'] / SNOW_CM_PER_MM_WATER - melt_mm)
+        
+        features = build_forecast_day_features(
+            hourly, day_hours, hour_index, day_hours[-1],
+            profile_time=profile_time,
+            snow_depth=depth,
+            depth_1_ago=depths[-1],
+            depth_2_ago=depths[-2],
+            depth_3_ago=depths[-3],
+            swe=swe,
+            rain_mm=day['rain'],
+        )
+        if features is None:
+            break
+        depths.append(depth)
+        prev_new_snow_m = new_snow_m
+        
+        day['snow_depth'] = depth
+        day['features'] = features
+        day['risk_source'] = 'model'
+        rows.append(features)
+        days.append(day)
+    
+    if satellite_days:
+        by_date = {d['date']: d for d in satellite_days}
+        days = [d for d in days if d['date'] in by_date]
+        for i, day in enumerate(days):
+            day['features'] = by_date[day['date']]['inputs']
+            if i:
+                prob = by_date[day['date']]['probability']
+                level, _cls, _msg = classify_risk(prob, day['snow_depth'], threshold)
+                day['risk_score'] = 0.0 if level == 'NONE' else prob
+                day['risk_level'] = level
+    elif rows:
+        try:
+            prediction = predict_avalanche(rows)
+        except Exception as e:
+            forecast_data['error'] = f"The neural network could not run: {e}"
+            return forecast_data
+        for day, prob in zip(days[1:], prediction['probabilities']):
+            level, _cls, _msg = classify_risk(prob, day['snow_depth'], threshold)
+            day['risk_score'] = 0.0 if level == 'NONE' else prob
+            day['risk_level'] = level
+    
+    forecast_data['daily'] = days
+    forecast_data['available'] = bool(days)
+    if not days:
+        forecast_data['error'] = 'Forecast data not available for this location'
     return forecast_data
 
 
-def calculate_forecast_risk(day_data, cumulative_snow_cm=None):
-    """Calculate avalanche risk score for a forecast day based on weather factors.
-    
-    Args:
-        day_data: Dictionary with weather data for the day
-        cumulative_snow_cm: Total snow depth in cm (current + accumulated forecast snowfall)
-    """
-    # If no snow exists and none is predicted, there's no avalanche risk
-    if cumulative_snow_cm is not None and cumulative_snow_cm <= 0:
-        return 0.0
-    
-    risk_score = 0.2  # Base risk (only applies if there's snow)
-    
-    # Temperature factors
-    temp_max = day_data.get('temp_max', 0) or 0
-    temp_min = day_data.get('temp_min', 0) or 0
-    temp_avg = (temp_max + temp_min) / 2
-    
-    # Warming above freezing increases risk
-    if temp_max > 0:
-        risk_score += 0.15
-    if temp_avg > 0:
-        risk_score += 0.1
-    
-    # Large temperature swings are dangerous
-    temp_range = temp_max - temp_min
-    if temp_range > 15:
-        risk_score += 0.1
-    
-    # New snow adds significant risk
-    snowfall = day_data.get('snowfall', 0) or 0
-    if snowfall > 30:  # Heavy snowfall (cm)
-        risk_score += 0.3
-    elif snowfall > 15:
-        risk_score += 0.2
-    elif snowfall > 5:
-        risk_score += 0.1
-    
-    # Rain on snow is very dangerous (but only if there's snow)
-    precip = day_data.get('precipitation', 0) or 0
-    if precip > 10 and temp_avg > 0 and cumulative_snow_cm and cumulative_snow_cm > 0:
-        risk_score += 0.2
-    
-    # High winds cause loading (but only matter if there's snow to transport)
-    wind_max = day_data.get('wind_max', 0) or 0
-    wind_gust = day_data.get('wind_gust', 0) or 0
-    
-    if cumulative_snow_cm and cumulative_snow_cm > 0:
-        if wind_gust > 60:  # Extreme gusts (km/h)
-            risk_score += 0.25
-        elif wind_gust > 40:
-            risk_score += 0.15
-        elif wind_max > 25:
-            risk_score += 0.1
-    
-    # High radiation causes surface warming
-    radiation = day_data.get('radiation', 0) or 0
-    if radiation > 20:  # MJ/m² (high for winter)
-        risk_score += 0.1
-    
-    return min(max(risk_score, 0.0), 1.0)
-
-
-def get_risk_level_from_score(score):
-    """Convert risk score to risk level string."""
-    if score <= 0:
-        return 'NONE'
-    elif score >= 0.7:
-        return 'HIGH'
-    elif score >= 0.4:
-        return 'MODERATE'
-    else:
-        return 'LOW'
+def get_model_forecast(results):
+    """The neural network forecast for an assessment (cached), or None when there is no model result."""
+    if not results or not results.get('used_model') or not results.get('model_inputs'):
+        return None
+    loc = results.get('location') or {}
+    lat, lon = extract_lat_lon(loc)
+    if lat is None or lon is None:
+        return None
+    return build_model_forecast(
+        lat, lon,
+        results['model_inputs'],
+        tuple(tuple(x) for x in (results.get('data_sources') or [])),
+        results['avalanche_probability'],
+        results['risk_level'],
+        results['threshold'],
+        (results.get('satellite') or {}).get('days'),
+    )
 
 
 def clamp_risk_pct(raw_pct, risk_level=None):
@@ -4882,7 +4801,7 @@ def generate_risk_summary(results, env_data, wind_results, location):
     elif risk_level == "MODERATE":
         summary_parts.append(f"<strong>Moderate avalanche conditions</strong> exist at this location ({elev_str} elevation).")
     else:
-        summary_parts.append(f"<strong>Conditions appear relatively stable</strong> at this location ({elev_str} elevation).")
+        summary_parts.append(f"<strong>Wet-snow avalanches look unlikely</strong> at this location ({elev_str} elevation). Dry slab avalanches are not covered by this model.")
     
     # Snow conditions
     if snow_depth > 0:
@@ -4955,7 +4874,7 @@ def find_safe_alternatives(lat, lon, current_risk, wind_results, radius_km=5):
         dangerous_aspects = wind_analysis.get('dangerous_aspects', [])
         wind_direction = wind_analysis.get('wind_direction', 0)
     
-    # Define alternative locations based on different terrain features
+    # Alternative locations by terrain feature
     # These are offsets that represent different aspects/terrain
     terrain_options = [
         {
@@ -5028,7 +4947,7 @@ def find_safe_alternatives(lat, lon, current_risk, wind_results, radius_km=5):
         }
     ]
     
-    # Calculate which aspects are windward (safer) vs leeward (dangerous)
+    # Which aspects are windward (safer) or leeward (dangerous)
     def is_windward(aspect):
         """Check if an aspect is windward (facing into the wind)."""
         if aspect in safe_aspects:
@@ -5100,7 +5019,7 @@ def find_safe_alternatives(lat, lon, current_risk, wind_results, radius_km=5):
 # Page configuration
 st.set_page_config(
     page_title="Avalanche Risk Assessment",
-    page_icon="📊",
+    page_icon=":material/landscape:",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -5730,7 +5649,7 @@ if 'dark_mode' not in st.session_state:
 
 # Initialize unit preference (metric or imperial)
 if 'use_imperial' not in st.session_state:
-    st.session_state.use_imperial = False
+    st.session_state.use_imperial = True   # (Leon, 2026-12-06: miles, feet, inches and °F by default)
 
 # Initialize user profile for personalized recommendations
 if 'user_profile' not in st.session_state:
@@ -5811,7 +5730,7 @@ def generate_personalized_recommendation(results, env_data, wind_results, profil
     if not profile.get('profile_set'):
         return None, None, None
     
-    prob = results.get('avalanche_probability', 0)
+    prob = advice_probability(results)
     risk_level = results.get('risk_level', 'Unknown')
     
     # Get profile factors
@@ -5831,19 +5750,19 @@ def generate_personalized_recommendation(results, env_data, wind_results, profil
     if effective_prob >= 0.7:
         decision = 'NO-GO'
         decision_color = '#dc2626'
-        decision_icon = '🛑'
+        decision_icon = ''
     elif effective_prob >= adjusted_threshold + 0.2:
         decision = 'NOT RECOMMENDED'
         decision_color = '#ea580c'
-        decision_icon = '⚠️'
+        decision_icon = ''
     elif effective_prob >= adjusted_threshold:
         decision = 'PROCEED WITH CAUTION'
         decision_color = '#f59e0b'
-        decision_icon = '⚡'
+        decision_icon = ''
     else:
         decision = 'ACCEPTABLE'
         decision_color = '#10b981'
-        decision_icon = '✓'
+        decision_icon = ''
     
     # Build personalized advice
     advice_points = []
@@ -5931,10 +5850,7 @@ def generate_personalized_recommendation(results, env_data, wind_results, profil
 # NATURAL LANGUAGE Q&A SYSTEM (AI-POWERED)
 # ============================================
 def build_avalanche_context(results, env_data, wind_results, location, user_profile=None, forecast_data=None):
-    """
-    Build a comprehensive context string with all avalanche data for the AI.
-    Includes current conditions, 7-day forecast, and predictions.
-    """
+    """Build a comprehensive context string with all avalanche data for the AI."""
     context_parts = []
     
     # Location info
@@ -5953,7 +5869,8 @@ def build_avalanche_context(results, env_data, wind_results, location, user_prof
 - Risk Level: {risk_level}
 - Avalanche Probability: {prob*100:.1f}%
 - Model Confidence: {confidence*100:.0f}%
-- Risk Message: {results.get('risk_message', '')}""")
+- Risk Message: {results.get('risk_message', '')}
+- The model covers wet-snow avalanches only. It says nothing about dry slab avalanches.""")
     
     # Environmental data
     if env_data:
@@ -5992,8 +5909,9 @@ def build_avalanche_context(results, env_data, wind_results, location, user_prof
 - Recommendations: {'; '.join(wa.get('recommendations', [])[:3])}""")
     
     # 7-day forecast and predictions
-    if forecast_data:
-        forecast_str = "7-DAY FORECAST & PREDICTIONS:\n"
+    if forecast_data and forecast_data.get('daily'):
+        forecast_str = ("7-DAY FORECAST (every day predicted by the same neural network; day 1 is today's assessment; "
+                        "later days use forecast weather and a snowpack carried forward from today):\n")
         daily_forecasts = forecast_data.get('daily', [])
         for day_idx, day in enumerate(daily_forecasts[:7], 1):
             risk = day.get('risk_level', 'Unknown')
@@ -6007,9 +5925,11 @@ def build_avalanche_context(results, env_data, wind_results, location, user_prof
             
             forecast_str += f"\nDay {day_idx} ({date}):\n"
             forecast_str += f"  Risk: {risk} ({prob_day*100:.0f}% probability)\n"
-            forecast_str += f"  Temp: {temp_high:.0f}°C to {temp_low:.0f}°C\n"
-            forecast_str += f"  Precipitation: {precip:.1f}mm, Snowfall: {snowfall:.1f}cm\n"
-            forecast_str += f"  Wind: {wind_max:.1f}km/h"
+            forecast_str += f"  Temp: {format_temp(temp_high)} to {format_temp(temp_low)}\n"
+            forecast_str += f"  Precipitation: {format_precip(precip)}, Snowfall: {format_snow_cm(snowfall)}\n"
+            forecast_str += f"  Wind: {format_speed(wind_max, 'wind_kmh')}\n"
+            if day.get('snow_depth') is not None:
+                forecast_str += f"  Snow depth used by the model: {format_snow_depth(day['snow_depth'])}"
         
         context_parts.append(forecast_str)
     
@@ -6029,11 +5949,7 @@ def build_avalanche_context(results, env_data, wind_results, location, user_prof
 
 
 def ask_avalanche_ai(question, results, env_data, wind_results, location, user_profile=None, forecast_data=None):
-    """
-    Use AI to answer avalanche-related questions with full context.
-    Uses free, no-API-key AI services with automatic fallback.
-    Includes current conditions, 7-day forecast, and model predictions.
-    """
+    """Use AI to answer avalanche-related questions with full context."""
     import requests
     import json
     
@@ -6102,7 +6018,7 @@ Provide a helpful, accurate answer based on the data above."""
     except Exception:
         pass
     
-    # --- Attempt 2: Pollinations text endpoint (simpler format) ---
+    # --- Attempt 2: Pollinations text endpoint ---
     if not answer:
         try:
             full_prompt = f"{system_prompt}\n\n{user_message}"
@@ -6183,7 +6099,7 @@ Provide a helpful, accurate answer based on the data above."""
         return "AI service temporarily unavailable. All free AI endpoints are down - please try again in a moment.", "warning"
     
     # Determine answer type based on content and risk level
-    prob = results.get('avalanche_probability', 0)
+    prob = advice_probability(results)
     answer_lower = answer.lower()
     
     if any(word in answer_lower for word in ['no-go', 'do not', 'avoid', 'dangerous', 'high risk', 'extreme']):
@@ -6202,21 +6118,19 @@ Provide a helpful, accurate answer based on the data above."""
     return answer, answer_type
 
 
-# Legacy function for backward compatibility (simplified fallback)
+# Legacy fallback
 def process_avalanche_question(question, results, env_data, wind_results, location, forecast_data=None):
-    """
-    Fallback function - redirects to AI-powered response.
-    """
+    """Fallback function - redirects to AI-powered response."""
     return ask_avalanche_ai(question, results, env_data, wind_results, location, forecast_data=forecast_data)
     
     # Wind questions
     if any(word in question_lower for word in ['wind', 'loading', 'blown', 'drift']):
         if loading_risk in ['HIGH', 'EXTREME']:
-            return f"**Wind loading is {loading_risk}.** Strong winds from {wind_dir} ({wind_speed:.1f} m/s) are creating dangerous wind slabs on {', '.join(leeward_aspects)}-facing slopes. Avoid these aspects. Safer travel on {', '.join(safe_aspects) if safe_aspects else 'lower-angle terrain'}.", "error"
+            return f"**Wind loading is {loading_risk}.** Strong winds from {wind_dir} ({format_speed(wind_speed, 'wind')}) are creating dangerous wind slabs on {', '.join(leeward_aspects)}-facing slopes. Avoid these aspects. Safer travel on {', '.join(safe_aspects) if safe_aspects else 'lower-angle terrain'}.", "error"
         elif loading_risk == 'MODERATE':
-            return f"**Moderate wind loading present.** Wind from {wind_dir} at {wind_speed:.1f} m/s. Watch for wind slabs on {', '.join(leeward_aspects)}-facing slopes, especially near ridgelines and in cross-loaded gullies.", "warning"
+            return f"**Moderate wind loading present.** Wind from {wind_dir} at {format_speed(wind_speed, 'wind')}. Watch for wind slabs on {', '.join(leeward_aspects)}-facing slopes, especially near ridgelines and in cross-loaded gullies.", "warning"
         else:
-            return f"**Wind loading is LOW.** Light winds from {wind_dir} ({wind_speed:.1f} m/s) mean minimal fresh wind slab formation. However, older wind slabs from previous storms may still exist.", "success"
+            return f"**Wind loading is LOW.** Light winds from {wind_dir} ({format_speed(wind_speed, 'wind')}) mean minimal fresh wind slab formation. However, older wind slabs from previous storms may still exist.", "success"
     
     # Snow/conditions questions
     if any(word in question_lower for word in ['snow', 'depth', 'new snow', 'fresh', 'powder', 'conditions']):
@@ -6224,14 +6138,14 @@ def process_avalanche_question(question, results, env_data, wind_results, locati
         change_cm = snow_change * 100
         
         response = f"**Current Snow Conditions:**\n\n"
-        response += f"• **Snow Depth:** {snow_cm:.0f} cm ({snow_depth*39.37:.1f} inches)\n"
+        response += f"• **Snow Depth:** {format_snow_cm(snow_cm)}\n"
         if change_cm > 0:
-            response += f"• **24hr Change:** +{change_cm:.0f} cm of new snow\n"
+            response += f"• **24hr Change:** +{format_snow_cm(change_cm)} of new snow\n"
             if change_cm > 30:
-                response += f"• ⚠️ **Significant loading** - new snow adds stress to weak layers\n"
+                response += f"• **Significant loading:** new snow adds stress to weak layers\n"
         elif change_cm < 0:
-            response += f"• **24hr Change:** {change_cm:.0f} cm (settlement/melt)\n"
-        response += f"• **Temperature:** {temp:.1f}°C ({temp*9/5+32:.1f}°F)\n"
+            response += f"• **24hr Change:** {format_snow_cm(change_cm)} (settlement/melt)\n"
+        response += f"• **Temperature:** {format_temp(temp)}\n"
         response += f"• **Stability Index:** {stability:.2f}"
         
         if stability < 1.5:
@@ -6247,11 +6161,11 @@ def process_avalanche_question(question, results, env_data, wind_results, locati
     if any(word in question_lower for word in ['temperature', 'temp', 'cold', 'warm', 'freezing', 'melt']):
         temp_f = temp * 9/5 + 32
         if temp > 0:
-            return f"**Temperature is {temp:.1f}°C ({temp_f:.1f}°F) - above freezing.** Warm temperatures can weaken the snowpack through melting. Wet loose avalanches become more likely, especially on sun-exposed slopes in the afternoon. Consider early morning starts.", "warning"
+            return f"**Temperature is {format_temp(temp)} - above freezing.** Warm temperatures can weaken the snowpack through melting. Wet loose avalanches become more likely, especially on sun-exposed slopes in the afternoon. Consider early morning starts.", "warning"
         elif temp > -5:
-            return f"**Temperature is {temp:.1f}°C ({temp_f:.1f}°F) - near freezing.** The snowpack may be undergoing temperature changes. Watch for changing conditions throughout the day.", "info"
+            return f"**Temperature is {format_temp(temp)} - near freezing.** The snowpack may be undergoing temperature changes. Watch for changing conditions throughout the day.", "info"
         else:
-            return f"**Temperature is {temp:.1f}°C ({temp_f:.1f}°F) - cold.** Cold temperatures generally preserve snowpack stability but can also preserve weak layers. Slab avalanches remain the primary concern.", "info"
+            return f"**Temperature is {format_temp(temp)} - cold.** Cold temperatures generally preserve snowpack stability but can also preserve weak layers. Slab avalanches remain the primary concern.", "info"
     
     # Tomorrow/forecast questions
     if any(word in question_lower for word in ['tomorrow', 'forecast', 'next', 'later', 'week', 'upcoming']):
@@ -6305,9 +6219,7 @@ def format_temp(celsius, include_unit=True):
     return f"{celsius:.1f}°C" if include_unit else f"{celsius:.1f}"
 
 def format_distance(meters, unit_type='snow'):
-    """Format distance/depth based on user preference.
-    unit_type: 'snow' for snow depth (cm/in), 'elevation' for elevation (m/ft), 'wind_distance' for km/mi
-    """
+    """Format distance/depth based on user preference."""
     if st.session_state.use_imperial:
         if unit_type == 'snow':
             inches = meters * 100 * 0.393701  # m to cm to inches
@@ -6327,6 +6239,13 @@ def format_distance(meters, unit_type='snow'):
         elif unit_type == 'wind_distance':
             return f"{meters:.1f} km"
 
+def fmt_elev(v):
+    """An elevation in metres that may be missing, in the visitor's units."""
+    try:
+        return format_distance(float(v), 'elevation')
+    except (TypeError, ValueError):
+        return "N/A"
+
 def format_snow_depth(meters):
     """Format snow depth from meters."""
     if st.session_state.use_imperial:
@@ -6342,9 +6261,7 @@ def format_snow_cm(cm):
     return f"{cm:.0f} cm"
 
 def format_speed(ms, unit_type='wind'):
-    """Format speed based on user preference.
-    unit_type: 'wind' for wind speed, 'wind_kmh' for wind in km/h
-    """
+    """Format speed based on user preference."""
     if st.session_state.use_imperial:
         if unit_type == 'wind':
             mph = ms * 2.237  # m/s to mph
@@ -6570,8 +6487,7 @@ else:
     st.markdown("""
 """, unsafe_allow_html=True)
 
-# Breadcrumb back to the project's detail page on the main portfolio.
-# Reorients visitors: they're still inside Leon's portfolio, in the AI section.
+# Breadcrumb back to the project page
 st.markdown("""
 <nav class="leon-breadcrumb">
   <span>←</span>
@@ -6594,7 +6510,7 @@ st.markdown("""
 # Main analysis mode selection
 analysis_mode = st.radio(
     "Analysis Mode",
-    ["📍 Single Point", "🗺️ Route Analysis"],
+    ["Single Point", "Route Analysis"],
     horizontal=True,
     help="Analyze a single location or an entire hiking/skiing route"
 )
@@ -6606,6 +6522,9 @@ if 'env_data' not in st.session_state:
     st.session_state.env_data = None
 if 'satellite_raw' not in st.session_state:
     st.session_state.satellite_raw = None
+if 'map_view_center' not in st.session_state:
+    st.session_state.map_view_center = None
+    st.session_state.map_view_zoom = None
 if 'data_sources' not in st.session_state:
     st.session_state.data_sources = []
 if 'inputs' not in st.session_state:
@@ -6631,12 +6550,12 @@ if 'wind_loading_results' not in st.session_state:
 # ============================================
 # ROUTE ANALYSIS MODE
 # ============================================
-if analysis_mode == "🗺️ Route Analysis":
+if analysis_mode == "Route Analysis":
     st.markdown('<p class="section-header">Draw Your Route</p>', unsafe_allow_html=True)
     
     st.markdown("""
     <div class="info-box">
-        <strong>Instructions:</strong> Use the polyline tool (📐) on the map to draw your route. 
+        <strong>Instructions:</strong> Use the line tool (top left of the map) to draw your route. 
         Click to add waypoints, double-click to finish. The route will be analyzed for avalanche risk at each segment.
     </div>
     """, unsafe_allow_html=True)
@@ -6818,11 +6737,11 @@ if analysis_mode == "🗺️ Route Analysis":
                         'Point': wp.get('index', 0) + 1,
                         'Lat': f"{wp.get('lat', 0):.4f}",
                         'Lon': f"{wp.get('lon', 0):.4f}",
-                        'Elevation (m)': wp.get('elevation', 'N/A'),
+                        f'Elevation ({get_elevation_unit()})': fmt_elev(wp.get('elevation')).split(' ')[0],
                         'Risk Level': wp.get('risk_level', 'N/A'),
                         'Risk Score': f"{(wp.get('risk_score') or 0)*100:.0f}%",
-                        'Temp (°C)': f"{wp.get('temperature', 0):.1f}" if wp.get('temperature') else 'N/A',
-                        'Wind (m/s)': f"{wp.get('wind_speed', 0):.1f}" if wp.get('wind_speed') else 'N/A'
+                        f'Temp ({get_temp_unit()})': format_temp(wp['temperature'], include_unit=False) if wp.get('temperature') is not None else 'N/A',
+                        f'Wind ({get_speed_unit()})': format_speed(wp['wind_speed'], 'wind').split(' ')[0] if wp.get('wind_speed') is not None else 'N/A'
                     })
                 df = pd.DataFrame(df_data)
                 st.dataframe(df, use_container_width=True, hide_index=True)
@@ -6883,12 +6802,12 @@ if analysis_mode == "🗺️ Route Analysis":
                 with col1:
                     st.metric("Wind Direction", f"{wind_analysis['wind_direction_cardinal']}")
                 with col2:
-                    st.metric("Wind Speed", f"{wind_speed:.1f} m/s")
+                    st.metric("Wind Speed", format_speed(wind_speed, 'wind'))
                 with col3:
                     st.metric("Loading Risk", wind_analysis['loading_risk'])
                 with col4:
                     max_gust = wind_data.get('current_gusts') or wind_data.get('max_speed_24h', 0)
-                    st.metric("Max Gusts (24h)", f"{max_gust:.1f} m/s")
+                    st.metric("Max Gusts (24h)", format_speed(max_gust, 'wind'))
                 
                 # Risk display card
                 loading_risk = wind_analysis['loading_risk']
@@ -6938,7 +6857,7 @@ if analysis_mode == "🗺️ Route Analysis":
                     st.markdown(f"• {rec}")
                 
                 # Show wind loading overlay on a map - shown directly
-                st.markdown("🗺️ **Wind Loading Zones**")
+                st.markdown("**Wind Loading Zones**")
                 wind_map = folium.Map(
                     location=[start_wp[0], start_wp[1]],
                     zoom_start=12,
@@ -6981,7 +6900,7 @@ if analysis_mode == "🗺️ Route Analysis":
         # ROUTE MODE: DETAILED TABS (Same as single point)
         # ============================================
         st.markdown("---")
-        st.markdown("### 📊 Detailed Analysis")
+        st.markdown("### Detailed Analysis")
         
         # Get representative location (route midpoint or start)
         if st.session_state.route_waypoints:
@@ -7017,9 +6936,10 @@ if analysis_mode == "🗺️ Route Analysis":
         }
         
         # Create tabs
-        rt_tab_forecast, rt_tab_summary, rt_tab_alternatives, rt_tab_profile, rt_tab_wind, rt_tab_conditions, rt_tab_live, rt_tab_details, rt_tab_ai = st.tabs([
-            "📅 Forecast", "📋 Summary", "🗺️ Alternatives", "👤 Personal",
-            "💨 Wind", "🌡️ Conditions", "📷 Live View", "ℹ️ Details", "🤖 Ask AI"
+        # No forecast tab here: the 7-day forecast is for a single point.
+        rt_tab_summary, rt_tab_alternatives, rt_tab_profile, rt_tab_wind, rt_tab_conditions, rt_tab_live, rt_tab_details, rt_tab_ai = st.tabs([
+            "Summary", "Alternatives", "Personal",
+            "Wind", "Conditions", "Live View", "Details", "Ask AI"
         ])
         
         # TAB: Route Summary
@@ -7143,7 +7063,7 @@ if analysis_mode == "🗺️ Route Analysis":
                         <div style="background: #fef2f2; border-left: 4px solid #dc2626;
                                     padding: 0.75rem 1rem; border-radius: 0 8px 8px 0; margin: 0.5rem 0;
                                     font-size: 0.9rem; color: #991b1b;">
-                            <strong>⚠️</strong> {warning}
+                            <strong>Warning:</strong> {warning}
                         </div>
                         """, unsafe_allow_html=True)
                 
@@ -7157,7 +7077,7 @@ if analysis_mode == "🗺️ Route Analysis":
                             border-radius: 12px; padding: 1.25rem;">
                     <strong style="color: #1e40af;">Get Personalized Recommendations</strong><br>
                     <span style="font-size: 0.9rem; color: #3b82f6;">
-                        Set up your risk profile in the sidebar (👤 Your Risk Profile) to receive 
+                        Set up your risk profile in the sidebar (Your Risk Profile) to receive 
                         advice tailored to your experience level, gear, and group size.
                     </span>
                 </div>
@@ -7165,7 +7085,7 @@ if analysis_mode == "🗺️ Route Analysis":
         
         # TAB: AI Assistant
         with rt_tab_ai:
-            st.warning("⚠️ **AI-Generated Content**: Responses are from a Large Language Model (LLM) and may be inaccurate. Always verify critical safety information with official sources.", icon="⚠️")
+            st.warning("**AI-Generated Content**: Responses are from a Large Language Model (LLM) and may be inaccurate. Always verify critical safety information with official sources.")
             st.caption("Ask anything about your route - the AI has access to all analysis data")
             
             if 'route_qa_history' not in st.session_state:
@@ -7185,7 +7105,7 @@ if analysis_mode == "🗺️ Route Analysis":
                     route_ask_btn = st.form_submit_button("Ask", type="primary", use_container_width=True)
             
             if route_ask_btn and route_question:
-                with st.spinner("🤖 Analyzing your route..."):
+                with st.spinner("Analyzing your route..."):
                     # Build route-specific context
                     route_context = f"""
                     ROUTE ANALYSIS DATA:
@@ -7215,8 +7135,7 @@ if analysis_mode == "🗺️ Route Analysis":
                         st.session_state.get('env_data'),
                         {'wind_analysis': wind_analysis} if start_wp and wind_data.get('available') else None,
                         route_loc,
-                        st.session_state.user_profile,
-                        forecast_data=st.session_state.get('route_forecast')
+                        st.session_state.user_profile
                     )
                 
                 answer_html = convert_md_to_html_route(answer)
@@ -7232,13 +7151,13 @@ if analysis_mode == "🗺️ Route Analysis":
             if st.session_state.route_qa_history:
                 for i, qa in enumerate(st.session_state.route_qa_history):
                     if qa['type'] == 'error':
-                        bg_color, border_color, icon = '#fef2f2', '#dc2626', '🛑'
+                        bg_color, border_color, icon = '#fef2f2', '#dc2626', ''
                     elif qa['type'] == 'warning':
-                        bg_color, border_color, icon = '#fffbeb', '#f59e0b', '⚠️'
+                        bg_color, border_color, icon = '#fffbeb', '#f59e0b', ''
                     elif qa['type'] == 'success':
-                        bg_color, border_color, icon = '#f0fdf4', '#10b981', '✅'
+                        bg_color, border_color, icon = '#f0fdf4', '#10b981', ''
                     else:
-                        bg_color, border_color, icon = '#f0f9ff', '#3b82f6', 'ℹ️'
+                        bg_color, border_color, icon = '#f0f9ff', '#3b82f6', ''
                     
                     st.markdown(f"""
                     <div style="background: #f8fafc; border-radius: 12px; padding: 1rem; margin: 0.5rem 0;
@@ -7304,63 +7223,7 @@ if analysis_mode == "🗺️ Route Analysis":
                     else:
                         st.info("No significantly safer alternatives found for the highest risk segment.")
             else:
-                st.success("✅ Route risk is LOW - your current route is a good choice!")
-        
-        # TAB: Forecast
-        with rt_tab_forecast:
-            route_lat, route_lon = extract_lat_lon(route_loc)
-            if route_lat is not None and route_lon is not None and route_lat != 0:
-                # For route analysis, use max risk score from route as current risk for day 1
-                route_max_risk = route_analysis.get('route_summary', {}).get('max_risk_score', None)
-                forecast = fetch_7day_forecast(route_lat, route_lon, 0, route_max_risk)
-                st.session_state.route_forecast = forecast  # Store forecast for AI context
-                
-                if forecast.get('available') and forecast.get('daily'):
-                    chart_result = create_forecast_chart(forecast)
-                    
-                    if chart_result:
-                        chart_data, daily = chart_result
-                        
-                        cols = st.columns(7)
-                        for i, day in enumerate(daily):
-                            with cols[i]:
-                                risk_score = day['risk_score']
-                                risk_level = day['risk_level']
-                                
-                                if risk_level == 'NONE':
-                                    bg_color, border_color, text_color = '#f3f4f6', '#9ca3af', '#6b7280'
-                                elif risk_level == 'HIGH':
-                                    bg_color, border_color, text_color = '#fef2f2', '#dc2626', '#dc2626'
-                                elif risk_level == 'MODERATE':
-                                    bg_color, border_color, text_color = '#fffbeb', '#f59e0b', '#d97706'
-                                else:
-                                    bg_color, border_color, text_color = '#f0fdf4', '#10b981', '#059669'
-                                
-                                st.markdown(f"""
-                                <div style="background: {bg_color}; border: 2px solid {border_color}; 
-                                            border-radius: 8px; padding: 0.5rem; text-align: center;">
-                                    <div style="font-size: 0.7rem; color: #6b7280;">{day['date_formatted']}</div>
-                                    <div style="font-size: 1.1rem; font-weight: 700; color: {text_color};">{clamp_risk_pct(risk_score*100, risk_level)}%</div>
-                                    <div style="font-size: 0.6rem; color: {text_color};">{risk_level}</div>
-                                </div>
-                                """, unsafe_allow_html=True)
-                        
-                        st.markdown("")
-                        st.markdown("**Risk Trend (Route Midpoint)**")
-                        day_labels = [d['date_formatted'] for d in daily]
-                        risk_df = pd.DataFrame({
-                            'Day': pd.Categorical(day_labels, categories=day_labels, ordered=True),
-                            'Risk (%)': [clamp_risk_pct(d['risk_score'] * 100, d.get('risk_level')) for d in daily]
-                        })
-                        st.bar_chart(risk_df.set_index('Day'))
-                else:
-                    error_msg = forecast.get('error')
-                    if error_msg:
-                        st.warning(f"Forecast data not available: {error_msg}")
-                    else:
-                        st.info("Forecast data not available")
-            else:
-                st.info("No route data available for forecast")
+                st.success("Route risk is LOW - your current route is a good choice!")
         
         # TAB: Wind (already shown above, but provide summary here)
         with rt_tab_wind:
@@ -7394,17 +7257,17 @@ if analysis_mode == "🗺️ Route Analysis":
                 # Verification link for wind data
                 st.markdown(f"""
                 <div style="background: #f0fdf4; border: 1px solid #dcfce7; border-radius: 6px; padding: 0.75rem; margin-bottom: 1rem; font-size: 0.85rem;">
-                    🔗 <a href="https://api.open-meteo.com/v1/forecast?latitude={start_wp['latitude']}&longitude={start_wp['longitude']}&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&timezone=auto" target="_blank" style="color: #059669;">Verify wind data from Open-Meteo API</a>
+                    <a href="https://api.open-meteo.com/v1/forecast?latitude={start_wp['latitude']}&longitude={start_wp['longitude']}&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&timezone=auto" target="_blank" style="color: #059669;">Verify wind data from Open-Meteo API</a>
                 </div>
                 """, unsafe_allow_html=True)
                 
                 col1, col2 = st.columns(2)
                 with col1:
-                    st.markdown("**🔴 Avoid (Wind Loaded):**")
+                    st.markdown("**Avoid (wind loaded):**")
                     st.markdown(f"Leeward: {', '.join(wind_analysis.get('leeward_aspects', []))}")
                     st.markdown(f"Cross-loaded: {', '.join(wind_analysis.get('cross_load_aspects', []))}")
                 with col2:
-                    st.markdown("**🟢 Prefer (Safer):**")
+                    st.markdown("**Prefer (safer):**")
                     st.markdown(f"{', '.join(wind_analysis.get('safe_aspects', ['All similar']))}")
             else:
                 st.info("Wind data not available for this route")
@@ -7425,8 +7288,8 @@ if analysis_mode == "🗺️ Route Analysis":
                 st.markdown(f"""
                 <div style="background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 8px; 
                             padding: 0.75rem; margin-bottom: 1rem; font-size: 0.85rem;">
-                    <strong>📍 Route Midpoint:</strong> {lat:.4f}°N, {lon:.4f}°E<br>
-                    <span style="color: #0369a1; font-size: 0.8rem;">🔗 Click "Verify" links to check data from each source</span>
+                    <strong>Route Midpoint:</strong> {format_coords(lat, lon, 4)}<br>
+                    <span style="color: #0369a1; font-size: 0.8rem;">Click "Verify" links to check data from each source</span>
                 </div>
                 """, unsafe_allow_html=True)
                 
@@ -7451,12 +7314,12 @@ if analysis_mode == "🗺️ Route Analysis":
                     if elevs:
                         st.markdown(render_data_with_verification(
                             "Elevation Range", max(elevs) - min(elevs), 
-                            f"{min(elevs):.0f} - {max(elevs):.0f}m", "Open-Elevation API", lat, lon
+                            f"{fmt_elev(min(elevs))} - {fmt_elev(max(elevs))}", "Open-Elevation API", lat, lon
                         ), unsafe_allow_html=True)
-                        st.caption(f"Gain: {max(elevs) - min(elevs):.0f}m")
+                        st.caption(f"Gain: {fmt_elev(max(elevs) - min(elevs))}")
                 
                 # Data source links for route mode
-                with st.expander("📊 Data Sources & Verification Links"):
+                with st.expander("Data Sources & Verification Links"):
                     st.markdown("**Route data sources:**")
                     
                     route_sources = [
@@ -7469,15 +7332,15 @@ if analysis_mode == "🗺️ Route Analysis":
                         if link_info:
                             url = link_info.get('url', '#')
                             api_url = link_info.get('api_url')
-                            link_html = f'<a href="{url}" target="_blank">🔗 Website</a>'
+                            link_html = f'<a href="{url}" target="_blank">Website</a>'
                             if api_url:
-                                link_html += f' | <a href="{api_url}" target="_blank">📡 API</a>'
+                                link_html += f' | <a href="{api_url}" target="_blank">API</a>'
                             st.markdown(f"• **{source}**: {params} - {link_html}", unsafe_allow_html=True)
                         else:
                             st.markdown(f"• **{source}**: {params}")
                     
                     st.markdown("---")
-                    st.markdown("**📋 Coordinates for manual verification:**")
+                    st.markdown("**Coordinates for manual verification:**")
                     st.code(f"Latitude: {lat:.6f}\nLongitude: {lon:.6f}")
             else:
                 st.info("No detailed conditions available")
@@ -7493,7 +7356,7 @@ if analysis_mode == "🗺️ Route Analysis":
                 st.markdown(f"""
                 <div style="background: linear-gradient(135deg, #1e3a5f 0%, #2d5a87 100%); 
                             border-radius: 12px; padding: 1rem; margin-bottom: 1rem; color: white;">
-                    <strong>📡 Live Weather - Route Midpoint</strong><br>
+                    <strong>Live Weather - Route Midpoint</strong><br>
                     <span style="font-size: 0.85rem; opacity: 0.9;">
                         {lat:.4f}°N, {lon:.4f}°E · Updated: {current_time}
                     </span>
@@ -7501,10 +7364,10 @@ if analysis_mode == "🗺️ Route Analysis":
                 """, unsafe_allow_html=True)
                 
                 layer_options = {
-                    "snowcover": "❄️ Snow Cover",
-                    "wind": "💨 Wind Speed",
-                    "temp": "🌡️ Temperature",
-                    "clouds": "☁️ Cloud Cover"
+                    "snowcover": "Snow Cover",
+                    "wind": "Wind Speed",
+                    "temp": "Temperature",
+                    "clouds": "Cloud Cover"
                 }
                 
                 selected_layer = st.selectbox(
@@ -7543,7 +7406,7 @@ if analysis_mode == "🗺️ Route Analysis":
             """)
             
             st.markdown("---")
-            st.caption("⚠️ Route analysis provides estimates based on available data. Always verify conditions on the ground and check local avalanche bulletins.")
+            st.caption("Route analysis provides estimates based on available data. Always verify conditions on the ground and check local avalanche bulletins.")
 
 
 # ============================================
@@ -7553,24 +7416,51 @@ else:
     # ============================================
     # SECTION 1: LOCATION SELECTION (always visible)
     # ============================================
-    st.markdown('<p class="section-header">📍 Choose Your Location</p>', unsafe_allow_html=True)
+    st.markdown('<p class="section-header">Choose Your Location</p>', unsafe_allow_html=True)
     
-    # Search box for location with fuzzy/predictive suggestions
-    search_query = st.text_input("🔍 Search for a place", placeholder="Search here or select a location on the map", 
+    def _select_point(lat, lon, view_zoom=None):
+        """Use this exact point for the assessment, and clear the old result."""
+        st.session_state.map_clicked_lat = lat
+        st.session_state.map_clicked_lon = wrap_longitude(lon)
+        if view_zoom is not None:
+            # Move the map there, nudged slightly so the map acts on it.
+            seq = st.session_state.get('_map_view_seq', 0) + 1
+            st.session_state._map_view_seq = seq
+            nudge = (seq % 2) * 1e-7
+            st.session_state.map_view_center = [lat + nudge, wrap_longitude(lon)]
+            st.session_state.map_view_zoom = view_zoom + nudge
+        st.session_state.assessment_results = None
+        st.session_state.satellite_raw = None
+        st.session_state.env_data = None
+        st.session_state.wind_loading_results = None
+    
+    # Search box: a place name, or coordinates typed in
+    search_query = st.text_input("Search for a place or type coordinates",
+                                  placeholder="Search for a place, or type coordinates such as 37.63061, -119.03258",
                                   key="location_search", label_visibility="collapsed")
     
-    # Show suggestions when user submits a search (uses Photon for typo-tolerant fuzzy matching)
-    # Clear the "just selected" flag if the user changed their query
+    # Clear the "just selected" flag if the query changed
     if search_query != st.session_state.get('_search_just_selected_query', ''):
         st.session_state._search_just_selected = False
     
-    if search_query and len(search_query) >= 2 and not st.session_state.get('_search_just_selected', False):
+    # A fixed slot for suggestions, so the map below is not rebuilt
+    suggestion_box = st.container()
+    
+    typed_coords = parse_coordinates(search_query)
+    if typed_coords and not st.session_state.get('_search_just_selected', False):
+        # Typed coordinates are used exactly as written
+        _select_point(typed_coords[0], typed_coords[1], view_zoom=14)
+        st.session_state._search_just_selected = True
+        st.session_state._search_just_selected_query = search_query
+        st.rerun()
+    elif search_query and len(search_query) >= 2 and not typed_coords and not st.session_state.get('_search_just_selected', False):
         suggestions_found = []
         try:
-            # Photon API - handles typos, partial words, extra words, autocomplete
-            photon_url = f"https://photon.komoot.io/api/?q={search_query}&limit=5&lang=en"
+            # Photon API: handles typos and partial words
             headers = {'User-Agent': 'AvalanchePredictor/1.0'}
-            resp = requests.get(photon_url, headers=headers, timeout=5)
+            resp = requests.get("https://photon.komoot.io/api/",
+                                params={'q': search_query, 'limit': 5, 'lang': 'en'},
+                                headers=headers, timeout=5)
             if resp.status_code == 200:
                 data = resp.json()
                 for feat in data.get('features', []):
@@ -7597,9 +7487,10 @@ else:
         # Fallback to Nominatim if Photon returns nothing
         if not suggestions_found:
             try:
-                geocode_url = f"https://nominatim.openstreetmap.org/search?q={search_query}&format=json&limit=5&addressdetails=1"
                 headers = {'User-Agent': 'AvalanchePredictor/1.0'}
-                resp = requests.get(geocode_url, headers=headers, timeout=5)
+                resp = requests.get("https://nominatim.openstreetmap.org/search",
+                                    params={'q': search_query, 'format': 'json', 'limit': 5, 'addressdetails': 1},
+                                    headers=headers, timeout=5)
                 if resp.status_code == 200:
                     for s in resp.json():
                         display_name = s.get('display_name', '')
@@ -7615,70 +7506,71 @@ else:
         
         if suggestions_found:
             for idx, s in enumerate(suggestions_found):
-                if st.button(f"📍 {s['display_name']}", key=f"suggestion_{idx}", use_container_width=True):
-                    st.session_state.map_clicked_lat = s['lat']
-                    st.session_state.map_clicked_lon = s['lon']
+                if suggestion_box.button(s['display_name'], key=f"suggestion_{idx}", use_container_width=True):
+                    _select_point(s['lat'], s['lon'], view_zoom=13)
                     st.session_state._search_just_selected = True
                     st.session_state._search_just_selected_query = search_query
-                    st.session_state.assessment_results = None
-                    st.session_state.satellite_raw = None
-                    st.session_state.env_data = None
-                    st.session_state.wind_loading_results = None
                     st.rerun()
         else:
-            st.caption("No results found. Try a different search or click the map.")
+            suggestion_box.caption("No results found. Try a different search, type coordinates, or click the map.")
     
-    # Map - always visible
-    default_lat = st.session_state.get('map_clicked_lat') or 40.0
-    default_lon = st.session_state.get('map_clicked_lon') or -105.5
-    default_zoom = 12 if st.session_state.get('map_clicked_lat') else 3
+    _sel_lat = st.session_state.get('map_clicked_lat')
+    _sel_lon = st.session_state.get('map_clicked_lon')
     
-    m = folium.Map(location=[default_lat, default_lon], zoom_start=default_zoom, tiles='OpenStreetMap')
-    
-    folium.TileLayer(
-        tiles='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-        attr='Esri', name='Satellite', overlay=False, show=False
-    ).add_to(m)
-    
+    # The base map never changes, so zoom and position are kept.
+    # The pin and results go in a separate layer.
+    m = folium.Map(location=[40.0, -105.5], zoom_start=4, tiles=None,
+                   control_scale=True, max_zoom=18, world_copy_jump=True)
     folium.TileLayer(
         tiles='https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
-        attr='OpenTopoMap', name='Terrain', overlay=False, show=False
+        attr='Map data: OpenStreetMap contributors, SRTM | Map style: OpenTopoMap (CC-BY-SA)',
+        name='Terrain (contour lines)', overlay=False, max_zoom=18, max_native_zoom=17
     ).add_to(m)
+    folium.TileLayer(
+        tiles='https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        attr='Esri, Maxar, Earthstar Geographics', name='Satellite', overlay=False, show=False,
+        max_zoom=18, max_native_zoom=18
+    ).add_to(m)
+    folium.TileLayer('OpenStreetMap', name='Street map', overlay=False, show=False, max_zoom=18).add_to(m)
+    folium.LayerControl(collapsed=False).add_to(m)
     
-    # Show pin marker at selected location
-    if st.session_state.get('map_clicked_lat'):
-        folium.Marker(
-            [st.session_state.map_clicked_lat, st.session_state.map_clicked_lon],
-            popup=f"📍 {st.session_state.map_clicked_lat:.4f}°N, {st.session_state.map_clicked_lon:.4f}°E",
-            tooltip="Your selected location",
-            icon=folium.Icon(color='red', icon='map-marker', prefix='fa')
-        ).add_to(m)
+    selection_layer = folium.FeatureGroup(name='Selected point')
+    if _sel_lat is not None and _sel_lon is not None:
+        # Draggable pin: where it is dropped is sent to the app as a click.
+        _pin = folium.Marker(
+            [_sel_lat, _sel_lon],
+            tooltip=f"Selected point: {format_coords(_sel_lat, _sel_lon)} (drag to move)",
+            icon=folium.Icon(color='red', icon='map-marker', prefix='fa'),
+            draggable=True,
+        )
+        _pin.add_to(selection_layer)
+        _pin.add_child(DraggablePin())
         
-        # Show prediction radius and alternatives if assessment has been run
+        # Prediction radius and alternatives after an assessment
         if st.session_state.get('assessment_results'):
             _results = st.session_state.assessment_results
             _risk = _results.get('avalanche_probability', 0)
             _risk_level = _results.get('risk_level', 'LOW')
             
-            # Prediction radius circle (5 km = radius used by find_safe_alternatives)
+            # Prediction radius circle (5 km)
+            # Not clickable, so a click inside it still moves the pin.
             radius_color = '#ef4444' if _risk_level == 'HIGH' else '#f59e0b' if _risk_level == 'MODERATE' else '#10b981'
             folium.Circle(
-                location=[st.session_state.map_clicked_lat, st.session_state.map_clicked_lon],
+                location=[_sel_lat, _sel_lon],
                 radius=5000,  # 5 km in meters
                 color=radius_color,
                 weight=2,
                 fill=True,
                 fill_color=radius_color,
                 fill_opacity=0.08,
-                popup=f"Model prediction radius (5 km)<br>Risk: {clamp_risk_pct(_risk * 100, _risk_level)}%",
-                tooltip="Prediction radius (5 km)"
-            ).add_to(m)
+                interactive=False,
+            ).add_to(selection_layer)
             
             # Show alternative location markers if risk is elevated
             if _risk_level in ['HIGH', 'MODERATE']:
                 _alts = find_safe_alternatives(
-                    st.session_state.map_clicked_lat,
-                    st.session_state.map_clicked_lon,
+                    _sel_lat,
+                    _sel_lon,
                     _risk,
                     st.session_state.get('wind_loading_results')
                 )
@@ -7687,56 +7579,46 @@ else:
                     for _alt in _alts:
                         folium.Marker(
                             [_alt['lat'], _alt['lon']],
-                            popup=f"<b>{_alt['name']}</b><br>Risk: {clamp_risk_pct(_alt['estimated_risk']*100)}%<br>↓ {_alt['risk_reduction']:.0f}% lower<br>{_alt['reason']}",
+                            popup=f"<b>{_alt['name']}</b><br>Risk: {clamp_risk_pct(_alt['estimated_risk']*100)}%<br>{_alt['risk_reduction']:.0f}% lower<br>{_alt['reason']}",
                             tooltip=f"{_alt['name']} ({_alt['risk_level']})",
                             icon=folium.Icon(color=alt_colors.get(_alt['risk_level'], 'blue'), icon='check', prefix='fa')
-                        ).add_to(m)
+                        ).add_to(selection_layer)
     
-    folium.LayerControl().add_to(m)
+    map_data = st_folium(
+        m, width=None, height=480, key="main_location_map",
+        returned_objects=["last_clicked"],
+        feature_group_to_add=selection_layer,
+        center=st.session_state.get('map_view_center'),
+        zoom=st.session_state.get('map_view_zoom'),
+        wrap_longitude=True,
+    )
+    st.caption("Zoom in close before you click (the scale bar is at the bottom left), then drag the pin to adjust it. "
+               "The assessment uses the exact point where the pin sits, shown to 5 decimal places (about 1 m). "
+               "Switch to Satellite or Street map at the top right.")
     
-    map_data = st_folium(m, width=None, height=450, key="main_location_map", returned_objects=["last_clicked"])
-    
-    # Handle map clicks (single or double click - just update pin location)
-    if map_data and map_data.get('last_clicked'):
-        clicked_lat = map_data['last_clicked']['lat']
-        clicked_lon = map_data['last_clicked']['lng']
-        # Only update if location actually changed (prevents double-click re-triggers)
-        if (st.session_state.get('map_clicked_lat') != clicked_lat or 
-            st.session_state.get('map_clicked_lon') != clicked_lon):
-            st.session_state.map_clicked_lat = clicked_lat
-            st.session_state.map_clicked_lon = clicked_lon
-            # Clear old assessment when location changes
-            st.session_state.assessment_results = None
-            st.session_state.satellite_raw = None
-            st.session_state.env_data = None
-            st.session_state.wind_loading_results = None
+    # Handle map clicks: the pin goes exactly where you clicked
+    _click = (map_data or {}).get('last_clicked')
+    if _click and _click.get('lat') is not None and _click.get('lng') is not None:
+        _click_key = (_click['lat'], _click['lng'])
+        # Only act on a new click
+        if st.session_state.get('_last_map_click') != _click_key:
+            st.session_state._last_map_click = _click_key
+            _select_point(_click['lat'], _click['lng'])
             st.rerun()
     
     # Show selected location info and Run Assessment button
-    if st.session_state.get('map_clicked_lat'):
+    if _sel_lat is not None and _sel_lon is not None:
         st.markdown(f"""
         <div style="background: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 10px; padding: 0.75rem 1rem; margin: 0.5rem 0;">
-            <div style="display: flex; align-items: center; gap: 0.5rem;">
-                <span style="font-size: 1.3rem;">📍</span>
-                <div>
-                    <strong style="color: #065f46;">Location selected</strong>
-                    <span style="color: #047857; font-size: 0.9rem;"> — {st.session_state.map_clicked_lat:.4f}°N, {st.session_state.map_clicked_lon:.4f}°E</span>
-                </div>
-            </div>
+            <strong style="color: #065f46;">Location selected:</strong>
+            <span style="color: #047857; font-size: 0.95rem; font-family: ui-monospace, monospace;">{format_coords(_sel_lat, _sel_lon)}</span>
         </div>
         """, unsafe_allow_html=True)
         
         if not st.session_state.assessment_results:
             st.markdown("")
-            if st.button("🔍 Run Avalanche Assessment", type="primary", use_container_width=True, key="run_assessment_btn"):
-                st.session_state.location = create_location_from_coords(
-                    st.session_state.map_clicked_lat,
-                    st.session_state.map_clicked_lon
-                )
-                st.session_state.location['elevation'] = get_elevation(
-                    st.session_state.map_clicked_lat,
-                    st.session_state.map_clicked_lon
-                )
+            if st.button("Run Avalanche Assessment", type="primary", use_container_width=True, key="run_assessment_btn"):
+                st.session_state.location = create_location_from_coords(_sel_lat, _sel_lon)
                 st.session_state.satellite_raw = None
                 st.session_state.run_assessment = True
                 st.session_state.env_data = None
@@ -7746,7 +7628,7 @@ else:
     else:
         st.markdown("""
         <div style="background: #fefce8; border: 1px solid #fde68a; border-radius: 10px; padding: 0.75rem 1rem; margin: 0.5rem 0; text-align: center;">
-            <span style="color: #92400e; font-size: 0.9rem;">👆 Click on the map above to place a pin at your location</span>
+            <span style="color: #92400e; font-size: 0.9rem;">Zoom in and click the map to drop a pin on the exact slope you want to check, then drag it to adjust, or search above.</span>
         </div>
         """, unsafe_allow_html=True)
     
@@ -7762,17 +7644,24 @@ else:
         # Location info header
         elev = loc.get('elevation', 0) or 0
         elev_display = format_distance(elev, 'elevation')
+        _terrain = ((st.session_state.satellite_raw or {}).get('sources') or {}).get('Terrain (Copernicus DEM)') or {}
+        _terrain_text = ""
+        if _terrain.get('available') and _terrain.get('slope_estimate') is not None:
+            if _terrain.get('aspect_cardinal'):
+                _terrain_text = f" · Slope {_terrain['slope_estimate']:.0f}° facing {_terrain['aspect_cardinal']}"
+            else:
+                _terrain_text = f" · Slope {_terrain['slope_estimate']:.0f}° (flat)"
         st.markdown(f"""
-        <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem;">
-            <span style="font-size: 1.5rem;">📍</span>
-            <div>
-                <div style="font-size: 1.1rem; font-weight: 600; color: #1f2937;">{loc.get('city', 'Unknown')}, {loc.get('region', '')}</div>
-                <div style="font-size: 0.8rem; color: #6b7280;">{loc['latitude']:.4f}°N, {loc['longitude']:.4f}°E · Elevation: {elev_display}</div>
-            </div>
+        <div style="margin-bottom: 0.5rem;">
+            <div style="font-size: 1.1rem; font-weight: 600; color: #1f2937;">{loc.get('city', 'Unknown')}, {loc.get('region', '')}</div>
+            <div style="font-size: 0.8rem; color: #6b7280;">{format_coords(loc['latitude'], loc['longitude'])} · Elevation: {elev_display}{_terrain_text}</div>
         </div>
         """, unsafe_allow_html=True)
+        if _terrain_text:
+            st.caption("Elevation, slope and aspect at this point come from a 90 m terrain model, so a short steep pitch "
+                       "inside a gentler slope can be steeper than shown.")
         
-        # Clamp displayed probability: NONE->0%, otherwise 0%->1%, 100%->90%
+        # Clamp shown probability: NONE is 0%, otherwise 1% to 90%
         display_prob = clamp_risk_pct(results['avalanche_probability'] * 100, results['risk_level'])
         st.markdown(f"""
         <div class="risk-card {results['risk_class']}" style="margin-top: 1rem;">
@@ -7785,31 +7674,41 @@ else:
         confidence_label = "High" if results['model_confidence'] >= 0.7 else "Medium" if results['model_confidence'] >= 0.4 else "Low"
         st.caption(f"{results['risk_message']} · Model confidence: {confidence_label}")
         
-        # Say so when a data provider did not answer, so the estimate is not read as complete
+        # Say so when a data provider did not answer
         _missing = (st.session_state.satellite_raw or {}).get('not_responding') or []
         if _missing:
             _names = ", ".join(_missing[:3]) + (f" and {len(_missing) - 3} more" if len(_missing) > 3 else "")
             _it = "it" if len(_missing) == 1 else "them"
-            st.caption(f"Note: {_names} did not respond, so this estimate was made without {_it}.")
+            st.caption(f"Note: {_names} did not respond, so " + ("those readings are missing below." if results.get('satellite') else f"this estimate was made without {_it}."))
+        
+        _satellite = results.get('satellite')
+        if _satellite:
+            _seen = _satellite['dates']
+            _day = lambda d: datetime.strptime(d, '%Y-%m-%d').strftime('%b %d').replace(' 0', ' ')
+            _used = [f"{name} from {_day(_seen[k][-1])}" for k, name in (('modis', 'MODIS snow and temperature'), ('radar', 'Sentinel-1 radar')) if k in _seen]
+            _pictures = "Newest satellite pictures used: " + ", ".join(_used) + "." if _used else "No recent satellite picture for this point, so weather and terrain only."
+            st.caption(f"{_pictures} The model covers wet-snow avalanches only. For dry slabs, check your local avalanche forecast.")
+        elif results.get('used_model'):
+            st.caption("The weather lookup for the satellite network failed, so this estimate comes from the app's first network, without satellite pictures.")
         
         # Quick recommendations based on risk
-        prob = results['avalanche_probability']
+        prob = advice_probability(results)
         if prob >= 0.7:
             st.markdown("""
             <div class="warning-box" style="margin: 1rem 0;">
-                <strong>⚠️ High Risk:</strong> Avoid avalanche terrain · Stay off steep slopes · Check local advisories
+                <strong>High Risk:</strong> Avoid avalanche terrain · Stay off steep slopes · Check local advisories
             </div>
             """, unsafe_allow_html=True)
         elif prob >= 0.4:
             st.markdown("""
             <div class="warning-box" style="margin: 1rem 0;">
-                <strong>⚠️ Caution:</strong> Use avalanche safety gear · Travel with partners · Know escape routes
+                <strong>Caution:</strong> Use avalanche safety gear · Travel with partners · Know escape routes
             </div>
             """, unsafe_allow_html=True)
         else:
             st.markdown("""
             <div class="info-box" style="margin: 1rem 0;">
-                <strong>✓ Lower Risk:</strong> Conditions appear more stable · Still carry safety gear · Stay vigilant
+                <strong>Lower Risk:</strong> Wet-snow avalanches look unlikely · Dry slabs are not covered · Still carry safety gear
             </div>
             """, unsafe_allow_html=True)
         
@@ -7831,12 +7730,12 @@ else:
         # ALL DETAILS IN TABBED SECTION
         # -------------------------------------------
         st.markdown("---")
-        st.markdown("### 📊 Detailed Forecast & Conditions")
+        st.markdown("### Detailed Forecast & Conditions")
         
         # Create tabs including the moved sections
         tab_forecast, tab_summary, tab_alternatives, tab_profile, tab_wind, tab_conditions, tab_live, tab_details, tab_ai = st.tabs([
-            "📅 Forecast", "📋 Summary", "🗺️ Alternatives", "👤 Personal",
-            "💨 Wind", "🌡️ Conditions", "📷 Live View", "ℹ️ Details", "🤖 Ask AI"
+            "Forecast", "Summary", "Alternatives", "Personal",
+            "Wind", "Conditions", "Live View", "Details", "Ask AI"
         ])
         
         # TAB: Conditions Summary (Today + Week)
@@ -7850,7 +7749,7 @@ else:
             )
             
             # === TODAY'S SUMMARY ===
-            st.markdown("#### 📌 Today's Conditions")
+            st.markdown("#### Today's Conditions")
             st.markdown(f"""
             <div style="background: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%); 
                         border-radius: 12px; padding: 1.25rem; margin: 0.5rem 0;
@@ -7872,16 +7771,13 @@ else:
             
             # === WEEK OUTLOOK ===
             st.markdown("---")
-            st.markdown("#### 📅 7-Day Outlook")
+            st.markdown("#### 7-Day Outlook")
             
-            # Fetch forecast for week summary
-            _sum_loc = results.get('location', st.session_state.location)
-            _sum_lat, _sum_lon = extract_lat_lon(_sum_loc) if _sum_loc else (None, None)
-            if _sum_loc and _sum_lat is not None and _sum_lon is not None:
-                _sum_snow = results.get('snow_depth', 0) or 0
-                _sum_ml_risk = results.get('avalanche_probability', None)
-                _sum_forecast = fetch_7day_forecast(_sum_lat, _sum_lon, _sum_snow, _sum_ml_risk)
-                
+            # The network forecast (shared with the Forecast tab)
+            _sum_forecast = get_model_forecast(results)
+            if _sum_forecast is None:
+                st.info("The 7-day forecast needs the neural network's assessment, which did not run this time.")
+            else:
                 if _sum_forecast.get('available') and _sum_forecast.get('daily'):
                     _sum_daily = _sum_forecast['daily']
                     
@@ -7895,21 +7791,25 @@ else:
                     _low_days = sum(1 for d in _sum_daily if d['risk_level'] == 'LOW')
                     _total_snow = sum(d.get('snowfall', 0) or 0 for d in _sum_daily)
                     
-                    # Week trend
-                    if len(_week_risks) >= 2:
+                    # Week trend (under one point counts as stable)
+                    if _high_days and _sum_daily[0]['risk_level'] != 'HIGH':
+                        _first_high = next(d for d in _sum_daily if d['risk_level'] == 'HIGH')
+                        _trend = f"Risk is <strong>high from {_first_high['date_formatted']}</strong>"
+                        _trend_color = "#dc2626"
+                    elif len(_week_risks) >= 2:
                         _first_half = sum(_week_risks[:3]) / 3
                         _second_half = sum(_week_risks[3:]) / max(len(_week_risks[3:]), 1)
-                        if _second_half > _first_half * 1.15:
-                            _trend = "📈 Risk is <strong>increasing</strong> through the week"
+                        if _second_half > _first_half * 1.15 and _second_half - _first_half >= 0.01:
+                            _trend = "Risk is <strong>increasing</strong> through the week"
                             _trend_color = "#dc2626"
-                        elif _second_half < _first_half * 0.85:
-                            _trend = "📉 Risk is <strong>decreasing</strong> through the week"
+                        elif _second_half < _first_half * 0.85 and _first_half - _second_half >= 0.01:
+                            _trend = "Risk is <strong>decreasing</strong> through the week"
                             _trend_color = "#10b981"
                         else:
-                            _trend = "➡️ Risk remains <strong>relatively stable</strong> this week"
+                            _trend = "Risk remains <strong>relatively stable</strong> this week"
                             _trend_color = "#f59e0b"
                     else:
-                        _trend = "➡️ Limited forecast data available"
+                        _trend = "Limited forecast data available"
                         _trend_color = "#6b7280"
                     
                     # Week summary card
@@ -7943,7 +7843,7 @@ else:
                         _week_parts.append(f"<strong>High risk</strong> is expected on {', '.join(_high_dates)}. Avoid avalanche terrain on these days.")
                     if _mod_days > 0:
                         _mod_dates = [d['date_formatted'] for d in _sum_daily if d['risk_level'] == 'MODERATE']
-                        _week_parts.append(f"<strong>Moderate conditions</strong> are forecast for {', '.join(_mod_dates)} — exercise caution in steep terrain.")
+                        _week_parts.append(f"<strong>Moderate conditions</strong> are forecast for {', '.join(_mod_dates)}. Use caution in steep terrain.")
                     if _low_days > 0:
                         _week_parts.append(f"<strong>{_low_days} day{'s' if _low_days > 1 else ''}</strong> show{'s' if _low_days == 1 else ''} lower risk, offering better windows for backcountry travel.")
                     if _total_snow > 5:
@@ -7962,9 +7862,7 @@ else:
                     </div>
                     """, unsafe_allow_html=True)
                 else:
-                    st.info("7-day forecast data not available for this location.")
-            else:
-                st.info("Location data not available for forecast.")
+                    st.info(f"7-day forecast not available for this location: {_sum_forecast.get('error') or 'no data'}")
         
         # TAB: Personal Assessment
         with tab_profile:
@@ -8033,7 +7931,7 @@ else:
                         <div style="background: #fef2f2; border-left: 4px solid #dc2626;
                                     padding: 0.75rem 1rem; border-radius: 0 8px 8px 0; margin: 0.5rem 0;
                                     font-size: 0.9rem; color: #991b1b;">
-                            <strong>⚠️</strong> {warning}
+                            <strong>Warning:</strong> {warning}
                         </div>
                         """, unsafe_allow_html=True)
                 
@@ -8047,7 +7945,7 @@ else:
                             border-radius: 12px; padding: 1.25rem;">
                     <strong style="color: #1e40af;">Get Personalized Recommendations</strong><br>
                     <span style="font-size: 0.9rem; color: #3b82f6;">
-                        Set up your risk profile in the sidebar (👤 Your Risk Profile) to receive 
+                        Set up your risk profile in the sidebar (Your Risk Profile) to receive 
                         advice tailored to your experience level, gear, and group size.
                     </span>
                 </div>
@@ -8055,7 +7953,7 @@ else:
         
         # TAB: AI Assistant
         with tab_ai:
-            st.warning("⚠️ **AI-Generated Content**: Responses are from a Large Language Model (LLM) and may be inaccurate. Always verify critical safety information with official sources.", icon="⚠️")
+            st.warning("**AI-Generated Content**: Responses are from a Large Language Model (LLM) and may be inaccurate. Always verify critical safety information with official sources.")
             st.caption("Ask anything in plain English - the AI has access to all current data")
             
             if 'qa_history' not in st.session_state:
@@ -8075,7 +7973,7 @@ else:
                     ask_button = st.form_submit_button("Ask", type="primary", use_container_width=True)
             
             if ask_button and user_question:
-                with st.spinner("🤖 Analyzing..."):
+                with st.spinner("Analyzing..."):
                     answer, answer_type = ask_avalanche_ai(
                         user_question,
                         results,
@@ -8083,7 +7981,7 @@ else:
                         st.session_state.wind_loading_results,
                         loc,
                         st.session_state.user_profile,
-                        forecast_data=st.session_state.get('forecast')
+                        forecast_data=get_model_forecast(results)
                     )
                 
                 answer_html = convert_md_to_html(answer)
@@ -8099,13 +7997,13 @@ else:
             if st.session_state.qa_history:
                 for i, qa in enumerate(st.session_state.qa_history):
                     if qa['type'] == 'error':
-                        bg_color, border_color, icon = '#fef2f2', '#dc2626', '🛑'
+                        bg_color, border_color, icon = '#fef2f2', '#dc2626', ''
                     elif qa['type'] == 'warning':
-                        bg_color, border_color, icon = '#fffbeb', '#f59e0b', '⚠️'
+                        bg_color, border_color, icon = '#fffbeb', '#f59e0b', ''
                     elif qa['type'] == 'success':
-                        bg_color, border_color, icon = '#f0fdf4', '#10b981', '✅'
+                        bg_color, border_color, icon = '#f0fdf4', '#10b981', ''
                     else:
-                        bg_color, border_color, icon = '#f0f9ff', '#3b82f6', 'ℹ️'
+                        bg_color, border_color, icon = '#f0f9ff', '#3b82f6', ''
                     
                     st.markdown(f"""
                     <div style="background: #f8fafc; border-radius: 12px; padding: 1rem; margin: 0.5rem 0;
@@ -8186,7 +8084,7 @@ else:
                             """, unsafe_allow_html=True)
                     
                     # Alternatives map - shown directly
-                    st.markdown("🗺️ **Alternatives Map**")
+                    st.markdown("**Alternatives Map**")
                     alt_map = folium.Map(
                         location=[loc['latitude'], loc['longitude']],
                         zoom_start=13,
@@ -8226,339 +8124,121 @@ else:
                 else:
                     st.info("Current location already has the lowest risk in the surrounding area.")
             else:
-                st.success("✅ Risk level is LOW - current location is already a good choice!")
+                st.success("Risk level is LOW - current location is already a good choice!")
                 st.caption("Alternative terrain suggestions appear when risk is MODERATE or HIGH.")
         
-        # TAB: 7-Day Forecast
+        # TAB: 7-Day Forecast (every day from the neural network)
         with tab_forecast:
-            forecast_loc = results.get('location', st.session_state.location)
-            forecast_lat, forecast_lon = extract_lat_lon(forecast_loc) if forecast_loc else (None, None)
-            if forecast_loc and forecast_lat is not None and forecast_lon is not None:
-                # Pass current snow depth and ML risk score for accurate risk calculation
-                current_snow_depth = results.get('snow_depth', 0) or 0
-                current_ml_risk = results.get('avalanche_probability', None)  # ML model's prediction for today
-                forecast = fetch_7day_forecast(forecast_lat, forecast_lon, current_snow_depth, current_ml_risk)
-                st.session_state.forecast = forecast  # Store forecast for AI context
-                
-                if forecast.get('available') and forecast.get('daily'):
-                    chart_result = create_forecast_chart(forecast)
-                    
-                    if chart_result:
-                        chart_data, daily = chart_result
-                        
-                        # Risk level cards for each day
-                        cols = st.columns(7)
-                        for i, day in enumerate(daily):
-                            with cols[i]:
-                                risk_score = day['risk_score']
-                                risk_level = day['risk_level']
-                                
-                                if risk_level == 'NONE':
-                                    bg_color = '#f3f4f6'
-                                    border_color = '#9ca3af'
-                                    text_color = '#6b7280'
-                                elif risk_level == 'HIGH':
-                                    bg_color = '#fef2f2'
-                                    border_color = '#dc2626'
-                                    text_color = '#dc2626'
-                                elif risk_level == 'MODERATE':
-                                    bg_color = '#fffbeb'
-                                    border_color = '#f59e0b'
-                                    text_color = '#d97706'
-                                else:
-                                    bg_color = '#f0fdf4'
-                                    border_color = '#10b981'
-                                    text_color = '#059669'
-                                
-                                st.markdown(f"""
-                                <div style="background: {bg_color}; border: 2px solid {border_color}; 
-                                            border-radius: 8px; padding: 0.5rem; text-align: center;">
-                                    <div style="font-size: 0.7rem; color: #6b7280; font-weight: 500;">{day['date_formatted']}</div>
-                                    <div style="font-size: 1.1rem; font-weight: 700; color: {text_color};">{clamp_risk_pct(risk_score*100, risk_level)}%</div>
-                                    <div style="font-size: 0.6rem; color: {text_color};">{risk_level}</div>
-                                </div>
-                                """, unsafe_allow_html=True)
-                        
-                        # Risk trend chart
-                        st.markdown("")
-                        st.markdown("**Risk Trend**")
-                        day_labels = [d['date_formatted'] for d in daily]
-                        risk_df = pd.DataFrame({
-                            'Day': pd.Categorical(day_labels, categories=day_labels, ordered=True),
-                            'Risk (%)': [clamp_risk_pct(d['risk_score'] * 100, d.get('risk_level')) for d in daily]
-                        })
-                        st.bar_chart(risk_df.set_index('Day'))
-                        
-                        # Weather details
-                        with st.expander("View detailed weather forecast"):
-                            # Helper function for snow display with unit conversion
-                            def format_forecast_snow(val):
-                                snow = val if val is not None else 0
-                                if snow == 0:
-                                    return "None"
-                                return format_snow_cm(snow)
-                            
-                            def format_forecast_rain(val):
-                                rain = val if val is not None else 0
-                                if rain == 0:
-                                    return "None"
-                                return format_precip(rain)
-                            
-                            def format_forecast_temp(val):
-                                temp = val if val is not None else 0
-                                return format_temp(temp)
-                            
-                            def format_forecast_wind(val):
-                                wind = val if val is not None else 0
-                                return format_speed(wind, 'wind_kmh')
-                            
-                            weather_df = pd.DataFrame({
-                                'Day': [d['date_formatted'] for d in daily],
-                                'High': [format_forecast_temp(d.get('temp_max', 0)) for d in daily],
-                                'Low': [format_forecast_temp(d.get('temp_min', 0)) for d in daily],
-                                'Snow': [format_forecast_snow(d.get('snowfall')) for d in daily],
-                                'Rain': [format_forecast_rain(d.get('precipitation')) for d in daily],
-                                'Wind': [format_forecast_wind(d.get('wind_max', 0)) for d in daily],
-                                'Gusts': [format_forecast_wind(d.get('wind_gust', 0)) for d in daily]
-                            })
-                            st.dataframe(weather_df, hide_index=True, use_container_width=True)
-                        
-                        # DETAILED FORECAST CONDITIONS - Show all model input features for each day
-                        with st.expander("🔬 Detailed Forecast Conditions (All Model Inputs)"):
-                            st.markdown("""
-                            <div style="background: #f0f9ff; border-left: 4px solid #0369a1; padding: 0.75rem; border-radius: 0 4px 4px 0; margin-bottom: 1rem;">
-                                <strong style="color: #0369a1;">Model Input Features</strong><br>
-                                <span style="font-size: 0.85rem; color: #0c4a6e;">
-                                Below are all 38 input features that the neural network uses for each forecast day. 
-                                Values are estimated or calculated from Open-Meteo forecast data using physics-based models.
-                                </span>
-                            </div>
-                            """, unsafe_allow_html=True)
-                            
-                            # Helper function to format input values with units
-                            def format_forecast_input(feature_name, value, forecast_day_data):
-                                """Format a forecast input value with appropriate units."""
-                                if value is None:
-                                    value = 0
-                                
-                                # Map feature names to units and formatting
-                                feature_formats = {
-                                    'TA': ('°C', 1),
-                                    'TA_daily': ('°C', 1),
-                                    'TSS_mod': ('°C', 1),
-                                    'ISWR_daily': ('W/m²', 0),
-                                    'ISWR_dir_daily': ('W/m²', 0),
-                                    'ISWR_diff_daily': ('W/m²', 0),
-                                    'ISWR_h_daily': ('W/m²', 0),
-                                    'ILWR': ('W/m²', 0),
-                                    'ILWR_daily': ('W/m²', 0),
-                                    'OLWR': ('W/m²', 0),
-                                    'OLWR_daily': ('W/m²', 0),
-                                    'Qw_daily': ('W/m²', 0),
-                                    'Qs': ('W/m²', 0),
-                                    'Ql': ('W/m²', 0),
-                                    'Ql_daily': ('W/m²', 0),
-                                    'max_height': ('cm', 0),
-                                    'max_height_1_diff': ('cm', 1),
-                                    'max_height_2_diff': ('cm', 1),
-                                    'max_height_3_diff': ('cm', 1),
-                                    'SWE_daily': ('mm', 1),
-                                    'MS_Rain_daily': ('mm', 1),
-                                    'water': ('kg/m²', 1),
-                                    'water_1_diff': ('kg/m²', 1),
-                                    'water_2_diff': ('kg/m²', 1),
-                                    'water_3_diff': ('kg/m²', 1),
-                                    'mean_lwc': ('%', 1),
-                                    'max_lwc': ('%', 1),
-                                    'std_lwc': ('%', 1),
-                                    'mean_lwc_2_diff': ('%', 1),
-                                    'mean_lwc_3_diff': ('%', 1),
-                                    'prop_up': ('fraction', 2),
-                                    'prop_wet_2_diff': ('fraction', 2),
-                                    'sum_up': ('kg/m²', 1),
-                                    'lowest_2_diff': ('cm', 1),
-                                    'lowest_3_diff': ('cm', 1),
-                                    'S5': ('index', 2),
-                                    'S5_daily': ('index', 2),
-                                    'profile_time': ('hour', 0),
-                                }
-                                
-                                unit, decimals = feature_formats.get(feature_name, ('', 1))
-                                
-                                # Format with the right number of decimals
-                                if isinstance(value, (int, float)):
-                                    try:
-                                        formatted = f"{float(value):.{decimals}f}".rstrip('0').rstrip('.')
-                                    except:
-                                        formatted = str(value)
-                                else:
-                                    formatted = str(value)
-                                
-                                if unit:
-                                    return f"{formatted} {unit}"
-                                return formatted
-                            
-                            # Build forecast conditions for each day
-                            for day_idx, day in enumerate(daily):
-                                day_date = day['date_formatted']
-                                risk_score = day['risk_score']
-                                risk_level = day['risk_level']
-                                
-                                # Estimate model input features for this forecast day
-                                # These are calculated/estimated from the raw weather forecast
-                                forecast_inputs = {}
-                                
-                                # Temperature
-                                ta_max = day.get('temp_max', 0) or 0
-                                ta_min = day.get('temp_min', 0) or 0
-                                forecast_inputs['TA'] = (ta_max + ta_min) / 2
-                                forecast_inputs['TA_daily'] = (ta_max + ta_min) / 2
-                                # TSS estimated as 2° colder than average air temp (standard approximation)
-                                forecast_inputs['TSS_mod'] = min(0, forecast_inputs['TA'] - 2)
-                                
-                                # Radiation
-                                radiation = day.get('radiation', 100) or 100
-                                forecast_inputs['ISWR_daily'] = radiation / 24  # Convert daily to hourly avg
-                                forecast_inputs['ISWR_dir_daily'] = (radiation / 24) * 0.6  # 60% direct
-                                forecast_inputs['ISWR_diff_daily'] = (radiation / 24) * 0.4  # 40% diffuse
-                                forecast_inputs['ISWR_h_daily'] = (radiation / 24) * 0.95
-                                
-                                # Longwave
-                                sigma = 5.67e-8
-                                ta_k = forecast_inputs['TA'] + 273.15
-                                forecast_inputs['ILWR'] = 0.75 * sigma * (ta_k ** 4)
-                                forecast_inputs['ILWR_daily'] = forecast_inputs['ILWR']
-                                forecast_inputs['OLWR'] = 0.98 * sigma * ((forecast_inputs['TSS_mod'] + 273.15) ** 4)
-                                forecast_inputs['OLWR_daily'] = forecast_inputs['OLWR']
-                                
-                                # Absorbed shortwave (albedo ~0.7 for old snow)
-                                albedo = 0.85 if day.get('snowfall', 0) > 5 else 0.7
-                                forecast_inputs['Qw_daily'] = (radiation / 24) * (1 - albedo)
-                                
-                                # Heat fluxes (simplified)
-                                wind = day.get('wind_max', 5) or 5
-                                forecast_inputs['Qs'] = wind * (forecast_inputs['TA'] - forecast_inputs['TSS_mod']) * 20
-                                forecast_inputs['Ql'] = wind * 0.6 * (forecast_inputs['TA'] - forecast_inputs['TSS_mod'])
-                                forecast_inputs['Ql_daily'] = forecast_inputs['Ql']
-                                
-                                # Snow properties
-                                snowfall = day.get('snowfall', 0) or 0
-                                forecast_inputs['max_height'] = (day.get('cumulative_snow_cm', 0) or 0) / 100  # Convert cm to m
-                                
-                                # Snow depth changes - simulate based on snowfall pattern
-                                if day_idx > 0:
-                                    prev_snowfall = daily[day_idx - 1].get('snowfall', 0) or 0
-                                    forecast_inputs['max_height_1_diff'] = (snowfall / 100)  # 1-day change in meters
-                                    prev_prev_snowfall = daily[day_idx - 2].get('snowfall', 0) or 0 if day_idx > 1 else 0
-                                    forecast_inputs['max_height_2_diff'] = ((snowfall + prev_snowfall) / 100)  # 2-day change
-                                    prev_prev_prev_snowfall = daily[day_idx - 3].get('snowfall', 0) or 0 if day_idx > 2 else 0
-                                    forecast_inputs['max_height_3_diff'] = ((snowfall + prev_snowfall + prev_prev_snowfall) / 100)  # 3-day
-                                else:
-                                    forecast_inputs['max_height_1_diff'] = snowfall / 100
-                                    forecast_inputs['max_height_2_diff'] = snowfall / 100
-                                    forecast_inputs['max_height_3_diff'] = snowfall / 100
-                                
-                                # SWE and precipitation
-                                forecast_inputs['SWE_daily'] = snowfall * 10  # Rough 10:1 snow:water ratio
-                                forecast_inputs['MS_Rain_daily'] = day.get('precipitation', 0) or 0
-                                
-                                # Liquid water content - higher if warm or raining
-                                is_melting = forecast_inputs['TA'] > 0 or forecast_inputs['MS_Rain_daily'] > 0
-                                forecast_inputs['water'] = (forecast_inputs['TA'] * 5) if is_melting else 0
-                                forecast_inputs['water_1_diff'] = forecast_inputs['water']
-                                forecast_inputs['water_2_diff'] = forecast_inputs['water'] * 0.5
-                                forecast_inputs['water_3_diff'] = forecast_inputs['water'] * 0.3
-                                forecast_inputs['mean_lwc'] = (forecast_inputs['water'] / max(forecast_inputs['max_height']*1000, 1)) * 100 if is_melting else 0
-                                forecast_inputs['max_lwc'] = forecast_inputs['mean_lwc'] * 1.5
-                                forecast_inputs['std_lwc'] = forecast_inputs['mean_lwc'] * 0.3
-                                forecast_inputs['mean_lwc_2_diff'] = forecast_inputs['mean_lwc'] * 0.5 if is_melting else 0
-                                forecast_inputs['mean_lwc_3_diff'] = forecast_inputs['mean_lwc'] * 0.3 if is_melting else 0
-                                
-                                # Wetness distribution
-                                forecast_inputs['prop_up'] = 0.5 if is_melting else 0.1
-                                forecast_inputs['prop_wet_2_diff'] = 0.1 if is_melting else -0.05
-                                forecast_inputs['sum_up'] = forecast_inputs['water'] * forecast_inputs['prop_up']
-                                forecast_inputs['lowest_2_diff'] = 0.1 if is_melting else 0
-                                forecast_inputs['lowest_3_diff'] = 0.15 if is_melting else 0
-                                
-                                # Stability index
-                                forecast_inputs['S5'] = 3.0  # Start from good stability
-                                if snowfall > 20:
-                                    forecast_inputs['S5'] -= 0.8
-                                if forecast_inputs['TA'] > 5:
-                                    forecast_inputs['S5'] -= 0.8
-                                elif forecast_inputs['TA'] > 0:
-                                    forecast_inputs['S5'] -= 0.5
-                                if forecast_inputs['mean_lwc'] > 5:
-                                    forecast_inputs['S5'] -= 0.6
-                                forecast_inputs['S5'] = max(0.5, min(4.0, forecast_inputs['S5']))
-                                forecast_inputs['S5_daily'] = -0.2 if forecast_inputs['TA'] > 2 else 0.1 if forecast_inputs['TA'] < -5 else 0
-                                
-                                # Time
-                                forecast_inputs['profile_time'] = 12  # Noon
-                                
-                                # Create expander for this day's detailed conditions
-                                with st.expander(f"📅 {day_date} - Risk: {risk_level} ({clamp_risk_pct(risk_score*100, risk_level)}%)", expanded=(day_idx == 0)):
-                                    # Color based on risk level
-                                    if risk_level == 'HIGH':
-                                        color = '#dc2626'
-                                    elif risk_level == 'MODERATE':
-                                        color = '#f59e0b'
-                                    else:
-                                        color = '#10b981'
-                                    
-                                    st.markdown(f"""
-                                    <div style="background: linear-gradient(90deg, {color}15 0%, transparent 100%); 
-                                                padding: 0.75rem; border-left: 4px solid {color}; border-radius: 0 4px 4px 0; 
-                                                margin-bottom: 1rem;">
-                                        <strong style="color: {color};">{risk_level} Risk - {clamp_risk_pct(risk_score*100, risk_level)}% probability</strong><br>
-                                        <span style="font-size: 0.85rem; color: #6b7280;">
-                                            📡 Data from: Open-Meteo Forecast API | 
-                                            <a href="https://api.open-meteo.com/v1/forecast?latitude={forecast_lat}&longitude={forecast_lon}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,wind_speed_10m_max,wind_gusts_10m_max,shortwave_radiation_sum&timezone=auto" target="_blank" style="color: #0369a1;">🔗 Verify</a>
-                                        </span>
-                                    </div>
-                                    """, unsafe_allow_html=True)
-                                    
-                                    # RAW DATA SECTION - Show the original forecast values
-                                    st.markdown("**📊 Raw Forecast Data**")
-                                    raw_data_cols = st.columns(3)
-                                    with raw_data_cols[0]:
-                                        st.markdown(f"**Temperature**<br>`High: {format_temp(day.get('temp_max', 0) or 0)}`<br>`Low: {format_temp(day.get('temp_min', 0) or 0)}`", unsafe_allow_html=True)
-                                    with raw_data_cols[1]:
-                                        _rain = day.get('precipitation', 0) or 0
-                                        _snow = day.get('snowfall', 0) or 0
-                                        st.markdown(f"**Precipitation**<br>`Rain: {format_precip(_rain) if _rain > 0 else 'None'}`<br>`Snow: {format_snow_cm(_snow) if _snow > 0 else 'None'}`", unsafe_allow_html=True)
-                                    with raw_data_cols[2]:
-                                        st.markdown(f"**Wind**<br>`Max: {format_speed(day.get('wind_max', 0) or 0, 'wind_kmh')}`<br>`Gust: {format_speed(day.get('wind_gust', 0) or 0, 'wind_kmh')}`", unsafe_allow_html=True)
-                                    
-                                    # Copy-paste friendly format
-                                    with st.expander("📋 Copy Raw Values (for verification)", expanded=False):
-                                        # Format all key features as "NAME VALUE, NAME VALUE, ..."
-                                        feature_pairs = []
-                                        key_features = ['TA', 'TA_daily', 'ISWR_daily', 'ISWR_dir_daily', 'ISWR_diff_daily', 
-                                                      'ILWR_daily', 'max_height', 'SWE_daily', 'MS_Rain_daily', 'pAlbedo',
-                                                      'Qs', 'Ql', 'water', 'max_lwc', 'S5']
-                                        
-                                        for feature in key_features:
-                                            if feature in forecast_inputs:
-                                                value = forecast_inputs[feature]
-                                                if isinstance(value, (list, np.ndarray)):
-                                                    value = value[day_idx] if day_idx < len(value) else 0
-                                                feature_pairs.append(f"{feature} {float(value):.4f}")
-                                        
-                                        copy_text = ", ".join(feature_pairs)
-                                        st.code(copy_text, language="text")
-                                        st.caption("👆 Copy this text and paste into a spreadsheet or verify against API response")
-                else:
-                    error_msg = forecast.get('error')
-                    if error_msg:
-                        st.warning(f"Forecast data not available: {error_msg}")
-                    else:
-                        st.info("Forecast data not available for this location")
-            elif forecast_loc:
-                st.warning("Forecast unavailable: location coordinates are missing.")
+            forecast = get_model_forecast(results)
+            if forecast is None:
+                st.info("The 7-day forecast runs the neural network, which did not run for this assessment, so there is no forecast this time.")
+            elif not (forecast.get('available') and forecast.get('daily')):
+                st.warning(f"Forecast not available: {forecast.get('error') or 'no data for this location'}")
             else:
-                st.info("Forecast data not available for this location")
+                daily = forecast['daily']
+                
+                # Risk level cards for each day
+                cols = st.columns(len(daily))
+                for i, day in enumerate(daily):
+                    with cols[i]:
+                        risk_score = day['risk_score']
+                        risk_level = day['risk_level']
+                        
+                        if risk_level == 'NONE':
+                            bg_color, border_color, text_color = '#f3f4f6', '#9ca3af', '#6b7280'
+                        elif risk_level == 'HIGH':
+                            bg_color, border_color, text_color = '#fef2f2', '#dc2626', '#dc2626'
+                        elif risk_level == 'MODERATE':
+                            bg_color, border_color, text_color = '#fffbeb', '#f59e0b', '#d97706'
+                        else:
+                            bg_color, border_color, text_color = '#f0fdf4', '#10b981', '#059669'
+                        
+                        st.markdown(f"""
+                        <div style="background: {bg_color}; border: 2px solid {border_color}; 
+                                    border-radius: 8px; padding: 0.5rem; text-align: center;">
+                            <div style="font-size: 0.7rem; color: #6b7280; font-weight: 500;">{'Today' if i == 0 else day['date_formatted']}</div>
+                            <div style="font-size: 1.1rem; font-weight: 700; color: {text_color};">{clamp_risk_pct(risk_score*100, risk_level)}%</div>
+                            <div style="font-size: 0.6rem; color: {text_color};">{risk_level}</div>
+                        </div>
+                        """, unsafe_allow_html=True)
+                
+                # Risk trend chart
+                st.markdown("")
+                st.markdown("**Avalanche probability from the neural network**")
+                import altair as alt
+                day_labels = [d['date_formatted'] for d in daily]
+                risk_df = pd.DataFrame({
+                    'Day': day_labels,
+                    'Risk (%)': [clamp_risk_pct(d['risk_score'] * 100, d.get('risk_level')) for d in daily],
+                    'Level': [d['risk_level'] for d in daily],
+                })
+                # Fixed 0 to 100% axis
+                bars = alt.Chart(risk_df).mark_bar().encode(
+                    x=alt.X('Day:N', sort=day_labels, title=None, axis=alt.Axis(labelAngle=0)),
+                    y=alt.Y('Risk (%):Q', scale=alt.Scale(domain=[0, 100]), title='Probability (%)'),
+                    color=alt.Color('Level:N', legend=None, scale=alt.Scale(
+                        domain=['NONE', 'LOW', 'MODERATE', 'HIGH'],
+                        range=['#9ca3af', '#10b981', '#f59e0b', '#dc2626'])),
+                    tooltip=['Day', 'Risk (%)', 'Level'],
+                )
+                high_line = alt.Chart(pd.DataFrame({'y': [forecast.get('threshold', 0.5) * 100]})).mark_rule(
+                    color='#dc2626', strokeDash=[4, 4]).encode(y='y:Q')
+                st.altair_chart(bars + high_line, use_container_width=True)
+                st.caption(f"The dashed line is the HIGH threshold ({forecast.get('threshold', 0.5) * 100:.0f}%). MODERATE starts at "
+                           f"{forecast.get('threshold', 0.5) * 70:.0f}%. These are the same thresholds as today's assessment.")
+                
+                st.markdown("""
+                <div style="background: #f0f9ff; border-left: 4px solid #0369a1; padding: 0.75rem; border-radius: 0 4px 4px 0; margin: 0.5rem 0 1rem 0; font-size: 0.85rem; color: #0c4a6e; line-height: 1.6;">
+                    <strong style="color: #0369a1;">How this forecast is made</strong><br>
+                    Every day goes through the same neural network as today's assessment, and the first day is that assessment.
+                    The weather of each day comes from the Open-Meteo forecast for this exact point, and the terrain stays the same.<br>
+                    <strong style="color: #0369a1;">Today only:</strong> the satellite pictures. Nobody can photograph tomorrow,
+                    so later days use weather and terrain alone, which the network was also trained for.
+                    Forecasts get less certain the further ahead they go.
+                </div>
+                """, unsafe_allow_html=True)
+                
+                # Weather details
+                with st.expander("Weather forecast for each day"):
+                    def format_forecast_amount(val, fmt):
+                        val = val if val is not None else 0
+                        return "None" if val == 0 else fmt(val)
+                    
+                    weather_df = pd.DataFrame({
+                        'Day': [d['date_formatted'] for d in daily],
+                        'High': [format_temp(d.get('temp_max') or 0) for d in daily],
+                        'Low': [format_temp(d.get('temp_min') or 0) for d in daily],
+                        'Snow': [format_forecast_amount(d.get('snowfall'), format_snow_cm) for d in daily],
+                        'Rain': [format_forecast_amount(d.get('rain'), format_precip) for d in daily],
+                        'Wind': [format_speed(d.get('wind_max') or 0, 'wind_kmh') for d in daily],
+                        'Gusts': [format_speed(d.get('wind_gust') or 0, 'wind_kmh') for d in daily],
+                        'Snow depth (estimate)': [format_snow_depth(d.get('snow_depth') or 0) for d in daily],
+                    })
+                    st.dataframe(weather_df, hide_index=True, use_container_width=True)
+                    _f_lat = forecast.get('requested_lat')
+                    _f_lon = forecast.get('requested_lon')
+                    st.markdown(
+                        f"Source: Open-Meteo forecast for {format_coords(_f_lat, _f_lon)} "
+                        f"([check the data](https://api.open-meteo.com/v1/forecast?latitude={_f_lat}&longitude={_f_lon}"
+                        f"&daily=temperature_2m_max,temperature_2m_min,rain_sum,snowfall_sum,wind_speed_10m_max,wind_gusts_10m_max,shortwave_radiation_sum&timezone=auto))"
+                    )
+                
+                # The exact inputs the network received for each day
+                with st.expander("Model inputs for each day"):
+                    input_names = satmodel.LABELS if results.get('satellite') else {f: f for f in features_for_input}
+                    feature_rows = []
+                    for feat, label in input_names.items():
+                        row = {'Feature': label}
+                        for d in daily:
+                            val = (d.get('features') or {}).get(feat)
+                            try:
+                                val = float(val)
+                                row[d['date_formatted']] = None if math.isnan(val) else round(val, 4)
+                            except (TypeError, ValueError):
+                                row[d['date_formatted']] = None
+                        feature_rows.append(row)
+                    st.dataframe(pd.DataFrame(feature_rows), hide_index=True, use_container_width=True, height=420)
+                    st.caption("Empty cells are inputs the network went without. Satellite pictures only exist for the first day.")
         
         # TAB 2: Wind Loading
         with tab_wind:
@@ -8604,14 +8284,14 @@ else:
                 # Verification link for wind data
                 st.markdown(f"""
                 <div style="background: #f0fdf4; border: 1px solid #dcfce7; border-radius: 6px; padding: 0.75rem; margin-bottom: 1rem; font-size: 0.85rem;">
-                    🔗 <a href="https://api.open-meteo.com/v1/forecast?latitude={wind_loc['latitude']}&longitude={wind_loc['longitude']}&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&timezone=auto" target="_blank" style="color: #059669;">Verify wind data from Open-Meteo API</a>
+                    <a href="https://api.open-meteo.com/v1/forecast?latitude={wind_loc['latitude']}&longitude={wind_loc['longitude']}&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&timezone=auto" target="_blank" style="color: #059669;">Verify wind data from Open-Meteo API</a>
                 </div>
                 """, unsafe_allow_html=True)
                 
                 # Slope recommendations
                 col1, col2 = st.columns(2)
                 with col1:
-                    st.markdown("**🔴 Avoid (Wind Loaded):**")
+                    st.markdown("**Avoid (wind loaded):**")
                     leeward = wind_analysis.get('leeward_aspects', [])
                     cross = wind_analysis.get('cross_load_aspects', [])
                     if leeward:
@@ -8622,7 +8302,7 @@ else:
                         st.markdown("Light winds - minimal loading")
                 
                 with col2:
-                    st.markdown("**🟢 Prefer (Safer):**")
+                    st.markdown("**Prefer (safer):**")
                     safe = wind_analysis.get('safe_aspects', [])
                     if safe:
                         st.markdown(f"{', '.join(safe)}")
@@ -8630,7 +8310,7 @@ else:
                         st.markdown("All aspects similar risk")
                 
                 # Wind loading map - shown directly
-                st.markdown("🗺️ **Wind Loading Map**")
+                st.markdown("**Wind Loading Map**")
                 wind_map = folium.Map(
                     location=[wind_loc['latitude'], wind_loc['longitude']],
                     zoom_start=13,
@@ -8651,7 +8331,7 @@ else:
                 
                 folium.Marker(
                     [wind_loc['latitude'], wind_loc['longitude']],
-                    popup=f"Elevation: {wind_loc.get('elevation', 'N/A')}m",
+                    popup=f"Elevation: {fmt_elev(wind_loc.get('elevation'))}",
                     icon=folium.Icon(color='blue', icon='info-sign')
                 ).add_to(wind_map)
                 
@@ -8669,7 +8349,7 @@ else:
             else:
                 st.info("Wind data not available for this location")
         
-        # TAB 3: Current Conditions - RAW API DATA WITH VERIFICATION LINKS
+        # TAB 3: Current Conditions
         with tab_conditions:
             if st.session_state.env_data and st.session_state.satellite_raw:
                 env = st.session_state.env_data
@@ -8697,20 +8377,7 @@ else:
                 import math
                 
                 def is_valid_value(val, allow_zero=True, allow_negative=False):
-                    """
-                    Check if a value is valid (not a NoData/fill value).
-                    
-                    Common NoData indicators:
-                    - None, NaN
-                    - -999, -999.0, -9999, -9999.0, -9999.9
-                    - Values below -900 (catch-all for negative fill values)
-                    - 32767 (MODIS fill value)
-                    
-                    Args:
-                        val: The value to check
-                        allow_zero: Whether 0 is considered valid (True for most params)
-                        allow_negative: Whether negative values are valid (True for temp, False for snow/precip)
-                    """
+                    """Check if a value is valid (not a NoData/fill value)."""
                     if val is None:
                         return False
                     
@@ -8726,7 +8393,7 @@ else:
                     if val in fill_values:
                         return False
                     
-                    # Catch-all for negative fill values (except for temperature which can be negative)
+                    # Negative fill values (temperature may be negative)
                     if not allow_negative and val < -900:
                         return False
                     
@@ -8792,10 +8459,10 @@ else:
                 st.markdown(f"""
                 <div style="background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 8px; 
                             padding: 0.75rem; margin-bottom: 1rem; font-size: 0.85rem;">
-                    <strong>📍 Data Location:</strong> {lat:.4f}°N, {lon:.4f}°E<br>
-                    <strong>⏱️ Last Updated:</strong> {timestamp[:19] if len(timestamp) > 19 else timestamp}<br>
+                    <strong>Data Location:</strong> {lat:.4f}°N, {lon:.4f}°E<br>
+                    <strong>Last Updated:</strong> {timestamp[:19] if len(timestamp) > 19 else timestamp}<br>
                     <span style="color: #0369a1; font-size: 0.8rem;">
-                        <strong>🔗 All values below are raw API outputs with verification links{unit_note}</strong>
+                        <strong>All values below are raw API outputs with verification links{unit_note}</strong>
                     </span>
                 </div>
                 """, unsafe_allow_html=True)
@@ -8804,7 +8471,7 @@ else:
                 date_today = datetime.now().strftime('%Y-%m-%d')
                 date_yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
                 
-                st.markdown("### 🛰️ Raw Satellite & API Data (Model Inputs)")
+                st.markdown("### Raw Satellite & API Data (Model Inputs)")
                 st.markdown("*Only showing data fetched directly from external sources - not calculated values*")
                 
                 # ========================================
@@ -8826,7 +8493,7 @@ else:
                     precip_val = current.get('precipitation')
                     sw_val = current.get('shortwave_radiation')
                     
-                    # Validate each value (temperature allows negative, others don't)
+                    # Validate each value
                     temp_valid = is_valid_value(temp_val, allow_negative=True)
                     snow_valid = is_valid_value(snow_val, allow_negative=False)
                     wind_valid = is_valid_value(wind_val, allow_negative=False)
@@ -8838,8 +8505,8 @@ else:
                     has_valid_data = any([temp_valid, snow_valid, wind_valid, rh_valid, precip_valid, sw_valid])
                     
                     if has_valid_data:
-                        with st.expander("🌐 Open-Meteo (Real-time Weather)", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("Open-Meteo (Real-time Weather)", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             col1, col2, col3 = st.columns(3)
                             with col1:
@@ -8881,7 +8548,7 @@ else:
                                     st.metric("Solar Radiation (W/m²)", f"{sw_val:.0f}")
                                     st.caption(f"Raw API: `shortwave_radiation: {sw_val}`")
                             
-                            # Show hourly snow depth array if available (filter valid values)
+                            # Hourly snow depth, if available
                             if hourly.get('snow_depth'):
                                 snow_arr = hourly['snow_depth']
                                 valid_snow_arr = filter_valid_array(snow_arr[-24:] if len(snow_arr) >= 24 else snow_arr, allow_negative=False)
@@ -8906,8 +8573,8 @@ else:
                     has_valid_data = any([latest_temp is not None, latest_snow is not None, latest_rad is not None])
                     
                     if has_valid_data:
-                        with st.expander("📊 ERA5 Reanalysis (Historical)", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("ERA5 Reanalysis (Historical)", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             col1, col2, col3 = st.columns(3)
                             with col1:
@@ -8954,7 +8621,7 @@ else:
                     web_url = f"https://wcc.sc.egov.usda.gov/nwcc/tabget?state=&report=STAND&format=HTML&lat={lat}&lon={lon}&radius=50"
                     api_url = f"https://wcc.sc.egov.usda.gov/awdbRestApi/services/v1/stations?networkCodes=SNTL&minLatitude={lat-0.5}&maxLatitude={lat+0.5}&minLongitude={lon-0.5}&maxLongitude={lon+0.5}"
                     
-                    # Filter stations with valid data (SNOTEL uses -99.9 and -999 as fill values)
+                    # Stations with valid data (SNOTEL fills with -99.9 and -999)
                     valid_stations = []
                     for station in snotel['stations'][:3]:
                         snow_in = station.get('snow_depth_in')
@@ -8969,8 +8636,8 @@ else:
                             valid_stations.append((station, snow_valid, swe_valid, temp_valid, snow_in, swe_in, temp_c))
                     
                     if valid_stations:
-                        with st.expander("🏔️ SNOTEL Stations (Western US)", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("SNOTEL Stations (Western US)", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             for station, snow_valid, swe_valid, temp_valid, snow_in, swe_in, temp_c in valid_stations:
                                 st.markdown(f"**Station: {station.get('name', 'Unknown')}** (ID: {station.get('station_id', 'N/A')})")
@@ -9012,8 +8679,8 @@ else:
                     swe_valid = is_valid_value(swe_mm, allow_negative=False)
                     
                     if snow_valid or swe_valid:
-                        with st.expander("🗺️ SNODAS (US Snow Analysis)", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("SNODAS (US Snow Analysis)", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             col1, col2 = st.columns(2)
                             with col1:
@@ -9048,8 +8715,8 @@ else:
                     lw_val = get_valid_from_dict(lw_rad, allow_negative=False) if lw_rad else None
                     
                     if sw_val is not None or lw_val is not None:
-                        with st.expander("☀️ NASA POWER (Radiation Data)", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("NASA POWER (Radiation Data)", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             col1, col2 = st.columns(2)
                             with col1:
@@ -9074,8 +8741,8 @@ else:
                     precip_valid = is_valid_value(precip, allow_negative=False)
                     
                     if precip_valid:
-                        with st.expander("🌧️ GPM Satellite Precipitation", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("GPM Satellite Precipitation", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             st.metric("Precipitation (mm)", f"{precip:.1f}")
                             if use_imperial:
@@ -9105,8 +8772,8 @@ else:
                             valid_stations.append((station, temp_valid, wind_valid, snow_valid, temp, wind, snow))
                     
                     if valid_stations:
-                        with st.expander("📡 MesoWest Regional Stations", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a>', unsafe_allow_html=True)
+                        with st.expander("MesoWest Regional Stations", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a>', unsafe_allow_html=True)
                             
                             for station, temp_valid, wind_valid, snow_valid, temp, wind, snow in valid_stations:
                                 st.markdown(f"**Station: {station.get('name', 'Unknown')}**")
@@ -9146,8 +8813,8 @@ else:
                     swe_valid = is_valid_value(swe, allow_negative=False)
                     
                     if swe_valid:
-                        with st.expander("📡 AMSR2 Microwave SWE", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a> | <a href="{api_url}" target="_blank">📡 View Raw API Response</a>', unsafe_allow_html=True)
+                        with st.expander("AMSR2 Microwave SWE", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a> | <a href="{api_url}" target="_blank">View Raw API Response</a>', unsafe_allow_html=True)
                             
                             st.metric("SWE (mm)", f"{swe:.1f}")
                             if use_imperial:
@@ -9167,8 +8834,8 @@ else:
                     swe_valid = is_valid_value(swe, allow_negative=False) and swe != -1
                     
                     if swe_valid:
-                        with st.expander("🌍 GlobSnow SWE (Northern Hemisphere)", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a>', unsafe_allow_html=True)
+                        with st.expander("GlobSnow SWE (Northern Hemisphere)", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a>', unsafe_allow_html=True)
                             
                             st.metric("SWE (mm)", f"{swe:.1f}")
                             if use_imperial:
@@ -9191,8 +8858,8 @@ else:
                     swe_valid = is_valid_value(swe, allow_negative=False)
                     
                     if fsc_valid or swe_valid:
-                        with st.expander("🇪🇺 Copernicus Snow Products", expanded=False):
-                            st.markdown(f'<a href="{web_url}" target="_blank">🔗 Open Website</a>', unsafe_allow_html=True)
+                        with st.expander("Copernicus Snow Products", expanded=False):
+                            st.markdown(f'<a href="{web_url}" target="_blank">Open Website</a>', unsafe_allow_html=True)
                             
                             col1, col2 = st.columns(2)
                             with col1:
@@ -9211,7 +8878,7 @@ else:
                 # DATA SOURCE COMPARISON & DISCREPANCY DETECTION
                 # ========================================
                 st.markdown("---")
-                st.markdown("### 🔄 Data Source Comparison")
+                st.markdown("### Data Source Comparison")
                 st.markdown("*Comparing overlapping measurements from different sources. Higher-ranked sources are generally more accurate.*")
                 
                 # Collect all measurements by parameter type
@@ -9219,9 +8886,9 @@ else:
                 temperature_sources = {}
                 swe_sources = {}
                 
-                # Source accuracy rankings (1 = most accurate for that parameter)
+                # Source accuracy rankings (1 = most accurate)
                 # Snow Depth: Ground stations > SNODAS > ERA5 > Open-Meteo
-                # Temperature: Ground stations > Open-Meteo (real-time) > ERA5
+                # Temperature: ground stations > Open-Meteo > ERA5
                 # SWE: SNOTEL > SNODAS > AMSR2 > GlobSnow > Copernicus
                 
                 snow_accuracy_rank = {
@@ -9339,7 +9006,7 @@ else:
                     if is_valid_value(cop_swe, allow_negative=False):
                         swe_sources['Copernicus'] = {'value': cop_swe, 'unit': 'mm', 'rank': swe_accuracy_rank.get('Copernicus', 99)}
                 
-                # Function to display comparison table with discrepancy detection
+                # Comparison table with discrepancy detection
                 def display_comparison(param_name, sources_dict, unit, threshold_pct=20):
                     """Display comparison table for a parameter with discrepancy warnings"""
                     if len(sources_dict) < 2:
@@ -9361,17 +9028,17 @@ else:
                     
                     # Determine severity
                     if discrepancy_pct > 50:
-                        severity = "🔴"
+                        severity = "(large difference)"
                         severity_text = "Major"
                         bg_color = "#fef2f2"
                         border_color = "#ef4444"
                     elif discrepancy_pct > threshold_pct:
-                        severity = "🟡"
+                        severity = "(some difference)"
                         severity_text = "Moderate"
                         bg_color = "#fefce8"
                         border_color = "#eab308"
                     else:
-                        severity = "🟢"
+                        severity = "(sources agree)"
                         severity_text = "Good"
                         bg_color = "#f0fdf4"
                         border_color = "#22c55e"
@@ -9388,7 +9055,7 @@ else:
                         
                         # Mark the best/recommended source
                         if source == best_source:
-                            marker = "✅ **RECOMMENDED**"
+                            marker = "**RECOMMENDED**"
                         else:
                             marker = ""
                         
@@ -9397,7 +9064,7 @@ else:
                             diff_pct = ((value - best_value) / best_value) * 100
                             diff_str = f"+{diff_pct:.1f}%" if diff_pct > 0 else f"{diff_pct:.1f}%"
                         else:
-                            diff_str = "—"
+                            diff_str = "n/a"
                         
                         # Format value with imperial if needed
                         if use_imperial:
@@ -9425,7 +9092,7 @@ else:
                         st.markdown(f"""
 <div style="background: {bg_color}; border: 1px solid {border_color}; border-radius: 6px; 
             padding: 0.75rem; margin: 0.5rem 0; font-size: 0.85rem;">
-    <strong>{severity} {severity_text} Discrepancy ({discrepancy_pct:.0f}%)</strong><br>
+    <strong>{severity_text} Discrepancy ({discrepancy_pct:.0f}%)</strong><br>
     Range: {min_val:.1f} - {max_val:.1f} {unit}<br>
     <em>Recommendation: Use <strong>{best_source}</strong> ({best_value:.1f} {unit}) as it has the highest accuracy ranking for this parameter.
     Ground-truth stations (SNOTEL, MesoWest) are generally most reliable, followed by high-resolution analysis products (SNODAS), 
@@ -9439,25 +9106,25 @@ else:
                 comparisons_shown = False
                 
                 if len(snow_depth_sources) >= 2:
-                    with st.expander("❄️ Snow Depth Comparison", expanded=False):
-                        display_comparison("❄️ Snow Depth", snow_depth_sources, "cm", threshold_pct=20)
+                    with st.expander("Snow Depth Comparison", expanded=False):
+                        display_comparison("Snow Depth", snow_depth_sources, "cm", threshold_pct=20)
                     comparisons_shown = True
                 
                 if len(temperature_sources) >= 2:
-                    with st.expander("🌡️ Temperature Comparison", expanded=False):
-                        display_comparison("🌡️ Temperature", temperature_sources, "°C", threshold_pct=15)
+                    with st.expander("Temperature Comparison", expanded=False):
+                        display_comparison("Temperature", temperature_sources, "°C", threshold_pct=15)
                     comparisons_shown = True
                 
                 if len(swe_sources) >= 2:
-                    with st.expander("💧 SWE Comparison", expanded=False):
-                        display_comparison("💧 Snow Water Equivalent (SWE)", swe_sources, "mm", threshold_pct=25)
+                    with st.expander("SWE Comparison", expanded=False):
+                        display_comparison("Snow Water Equivalent (SWE)", swe_sources, "mm", threshold_pct=25)
                     comparisons_shown = True
                 
                 if not comparisons_shown:
-                    st.info("ℹ️ Not enough overlapping data sources available for comparison at this location.")
+                    st.info("Not enough overlapping data sources available for comparison at this location.")
                 
                 # Accuracy explanation
-                with st.expander("ℹ️ Understanding Data Source Accuracy Rankings", expanded=False):
+                with st.expander("Understanding Data Source Accuracy Rankings", expanded=False):
                     st.markdown("""
 **Why sources have different accuracy:**
 
@@ -9482,8 +9149,17 @@ else:
                 # SUMMARY: WHAT THE MODEL ACTUALLY USED
                 # ========================================
                 st.markdown("---")
-                st.markdown("### 📋 Model Input Summary")
-                st.markdown("*These are the final values passed to the avalanche prediction model:*")
+                st.markdown("### Model Input Summary")
+                if results.get('satellite'):
+                    st.markdown("*What the network was given for today:*")
+                    _inputs = results['satellite']['days'][0]['inputs']
+                    st.dataframe(pd.DataFrame([
+                        {'Input': label, 'Value': round(_inputs[k], 3), 'Source': satmodel.source(k)}
+                        for k, label in satmodel.LABELS.items() if _inputs.get(k) is not None and not math.isnan(_inputs[k])
+                    ]), hide_index=True, use_container_width=True)
+                    st.markdown("*Other readings, shown in the app but not used by the network:*")
+                else:
+                    st.markdown("*These are the final values passed to the avalanche prediction model:*")
                 
                 # Get data sources for attribution
                 data_sources_dict = {}
@@ -9557,22 +9233,22 @@ else:
                 if model_inputs:
                     # Create a dataframe for clean display
                     import pandas as pd
-                    with st.expander("📊 Satellite/API Input Values", expanded=False):
+                    with st.expander("Satellite/API Input Values", expanded=False):
                         df = pd.DataFrame(model_inputs)
                         st.dataframe(df, hide_index=True, use_container_width=True)
                         
-                        # Generate copy-paste format: "param1 value1, param2 value2, ..."
+                        # Copy-paste format: "param1 value1, param2 value2, ..."
                         copy_text_satellite = ", ".join([f"{row['Parameter']} {row['Value']}" for row in model_inputs])
                         st.code(copy_text_satellite, language=None)
-                        st.caption("👆 Click above to select, then copy (Ctrl+C)")
+                        st.caption("Click above to select, then copy (Ctrl+C)")
                 
                 # Show KNN imputed values in a separate collapsable table
                 knn_info = st.session_state.get('knn_imputation_info', {})
                 knn_imputed = knn_info.get('knn_imputed_values', {})
                 
                 if knn_imputed:
-                    with st.expander(f"🔮 KNN Predicted Values ({len(knn_imputed)} features)", expanded=False):
-                        st.markdown("*These values were predicted by the KNN imputer (k=5, distance-weighted) based on similar conditions in the training data (~50,000 samples):*")
+                    with st.expander(f"KNN Predicted Values ({len(knn_imputed)} features)", expanded=False):
+                        st.markdown("*These values were predicted by the KNN imputer (k=5, distance-weighted) based on similar conditions in the training data (about 13,600 Swiss records):*")
                         
                         knn_rows = []
                         for param, value in knn_imputed.items():
@@ -9589,24 +9265,24 @@ else:
                             # Generate copy-paste format for KNN values
                             copy_text_knn = ", ".join([f"{row['Parameter']} {row['KNN Predicted Value']}" for row in knn_rows])
                             st.code(copy_text_knn, language=None)
-                            st.caption(f"👆 Click above to select, then copy (Ctrl+C) · {len(knn_imputed)} of {knn_info.get('total_features', 38)} features imputed")
+                            st.caption(f"Click above to select, then copy (Ctrl+C) · {len(knn_imputed)} of {knn_info.get('total_features', 38)} features imputed")
                 
-                # Combined copy button for ALL model inputs (satellite + KNN)
+                # Copy button for all model inputs
                 all_inputs = {}
                 for row in model_inputs:
                     all_inputs[row['Parameter']] = row['Value']
                 for row in knn_rows if knn_imputed else []:
                     all_inputs[row['Parameter']] = row['KNN Predicted Value']
                 
-                if all_inputs:
-                    st.markdown("**📋 All Model Inputs (Combined)**")
+                if all_inputs and not results.get('satellite'):
+                    st.markdown("**All Model Inputs (Combined)**")
                     copy_text_all = ", ".join([f"{param} {val}" for param, val in all_inputs.items()])
                     st.code(copy_text_all, language=None)
-                    st.caption(f"👆 All {len(all_inputs)} features in copy-paste format")
+                    st.caption(f"All {len(all_inputs)} features in copy-paste format")
                 
                 # Coordinate box for manual verification
                 st.markdown("---")
-                st.markdown("**📋 Coordinates for manual verification:**")
+                st.markdown("**Coordinates for manual verification:**")
                 col1, col2 = st.columns(2)
                 with col1:
                     st.code(f"Latitude: {lat:.6f}\nLongitude: {lon:.6f}")
@@ -9634,7 +9310,7 @@ else:
                             border-radius: 12px; padding: 1rem; margin-bottom: 1rem; color: white;">
                     <div style="display: flex; justify-content: space-between; align-items: center;">
                         <div>
-                            <strong style="font-size: 1.1rem;">📡 Live Weather Conditions</strong><br>
+                            <strong style="font-size: 1.1rem;">Live Weather Conditions</strong><br>
                             <span style="font-size: 0.85rem; opacity: 0.9;">
                                 Location: {lat:.4f}°N, {lon:.4f}°E
                             </span>
@@ -9649,13 +9325,13 @@ else:
                 
                 # Layer selection
                 layer_options = {
-                    "snowcover": "❄️ Snow Cover",
-                    "snowAccu": "🌨️ Snow Accumulation",
-                    "satellite": "🛰️ Satellite View",
-                    "radar": "📡 Precipitation Radar",
-                    "temp": "🌡️ Temperature",
-                    "clouds": "☁️ Cloud Cover",
-                    "wind": "💨 Wind Speed"
+                    "snowcover": "Snow Cover",
+                    "snowAccu": "Snow Accumulation",
+                    "satellite": "Satellite View",
+                    "radar": "Precipitation Radar",
+                    "temp": "Temperature",
+                    "clouds": "Cloud Cover",
+                    "wind": "Wind Speed"
                 }
                 
                 col1, col2 = st.columns([2, 1])
@@ -9700,7 +9376,7 @@ else:
                 st.info(f"**{layer_options[selected_layer]}:** {layer_descriptions[selected_layer]}")
                 
                 # Additional satellite image sources
-                with st.expander("🌐 Additional Satellite Resources"):
+                with st.expander("Additional Satellite Resources"):
                     st.markdown("""
                     **Direct links to satellite imagery for this location:**
                     """)
@@ -9719,7 +9395,7 @@ else:
                         st.markdown(f"""
                         <a href="{nasa_link}" target="_blank" style="text-decoration: none;">
                             <div style="background: #1a365d; color: white; padding: 0.75rem; border-radius: 8px; text-align: center;">
-                                🛰️ NASA Worldview
+                                NASA Worldview
                             </div>
                         </a>
                         """, unsafe_allow_html=True)
@@ -9727,7 +9403,7 @@ else:
                         st.markdown(f"""
                         <a href="{zoom_earth_link}" target="_blank" style="text-decoration: none;">
                             <div style="background: #065f46; color: white; padding: 0.75rem; border-radius: 8px; text-align: center;">
-                                🌍 Zoom Earth
+                                Zoom Earth
                             </div>
                         </a>
                         """, unsafe_allow_html=True)
@@ -9735,7 +9411,7 @@ else:
                         st.markdown(f"""
                         <a href="{sentinel_link}" target="_blank" style="text-decoration: none;">
                             <div style="background: #7c3aed; color: white; padding: 0.75rem; border-radius: 8px; text-align: center;">
-                                📡 Sentinel Hub
+                                Sentinel Hub
                             </div>
                         </a>
                         """, unsafe_allow_html=True)
@@ -9743,7 +9419,7 @@ else:
                     st.caption("Click above to open high-resolution satellite imagery in a new tab. These sources provide detailed snow and terrain visualization.")
                 
                 # Tips for interpreting imagery
-                with st.expander("💡 How to Read Snow Imagery"):
+                with st.expander("How to Read Snow Imagery"):
                     st.markdown("""
                     **Snow Cover Interpretation:**
                     - **Bright white areas**: Fresh snow or significant snow depth
@@ -9751,10 +9427,10 @@ else:
                     - **Dark patches in snow**: Exposed rock, avalanche debris, or wind-scoured areas
                     
                     **Key Features to Look For:**
-                    - 🔺 **Avalanche paths**: Look for strip patterns down slopes
-                    - 💨 **Wind loading signs**: Cornices visible as shadows on ridgelines
-                    - 🌊 **Snow drifts**: Asymmetric snow patterns around terrain features
-                    - ⚡ **Recent activity**: Fresh debris at the bottom of slopes
+                    - **Avalanche paths**: Look for strip patterns down slopes
+                    - **Wind loading signs**: Cornices visible as shadows on ridgelines
+                    - **Snow drifts**: Asymmetric snow patterns around terrain features
+                    - **Recent activity**: Fresh debris at the bottom of slopes
                     
                     **Timing Notes:**
                     - Satellite images are typically updated 1-2 times daily
@@ -9766,35 +9442,35 @@ else:
         
         # TAB 5: Details
         with tab_details:
-            st.markdown("**🧠 Machine Learning Model:**")
+            st.markdown("**Machine Learning Model:**")
             st.markdown("""
-            **OptimizedSafetyPINN** - A Physics-Informed Neural Network optimized for safety:
-            - **Architecture**: 256→256→128→128→64 with attention mechanism & residual connections
-            - **Training**: ~50,000 snow profiles from Swiss/US mountain stations
-            - **Focus**: 90% weight on detecting avalanches (high recall to minimize missed dangers)
-            - **Dual Output**: Avalanche probability + physics-constrained temperature prediction
+            A physics-informed neural network for **wet-snow avalanche days**:
+            - **Architecture**: two layers of 64, five networks averaged
+            - **Inputs**: 45 values from weather, terrain, MODIS and Sentinel-1 pictures
+            - **Training data**: EnviDat station records from Switzerland, 11,362 rows over 314 days in 14 winters, 90 of them wet-snow avalanche days
+            - **Rare avalanches**: SMOTE adds made-up avalanche rows between real ones until there is one for every two others
+            - **Also learns**: the snowpack values simulated for those stations, as extra outputs
             """)
             
-            st.markdown("**🔄 KNN Data Imputation:**")
+            st.markdown("**Test:**")
             st.markdown("""
-            Missing satellite data is filled using **K-Nearest Neighbors** (k=5, distance-weighted):
-            - Loads 4 training datasets from GitHub
-            - Finds 5 most similar historical snow conditions
-            - Uses their feature values to estimate missing data
+            Each winter was left out in turn and predicted by a network that never saw it. At the HIGH mark it caught 95% of the
+            avalanche rows and raised a false alarm on 2.5% of the others. HIGH starts at a 12% chance, low on purpose, because
+            missing an avalanche day is worse than a false alarm. With or without satellite pictures the scores were
+            about the same, so weather and terrain do most of the work.
             """)
             
-            # Show imputation stats if available
-            if hasattr(st.session_state, 'knn_imputation_info'):
-                info = st.session_state.knn_imputation_info
-                col1, col2, col3 = st.columns(3)
-                with col1:
-                    st.metric("Features from Satellite", info.get('features_from_satellite', 'N/A'))
-                with col2:
-                    st.metric("Features Imputed (KNN)", info.get('features_imputed', 'N/A'))
-                with col3:
-                    st.metric("Total Features", info.get('total_features', 38))
+            st.markdown("**When something is missing:**")
+            st.markdown("""
+            Clouds, or a satellite that has not passed lately, leave gaps. The network was trained with pictures left out at random,
+            so it can go without them. If the weather service does not answer, the app falls back to its first network, which fills gaps with KNN.
+            """)
             
-            st.markdown("**⚡ Physics in Loss Function:**")
+            if results.get('satellite') and results['satellite']['missing']:
+                _names = {'modis': 'MODIS', 'radar': 'Sentinel-1 radar'}
+                st.caption("Left out today: " + ", ".join(f"{_names[k]} ({why})" for k, why in results['satellite']['missing'].items()))
+            
+            st.markdown("**Physics in Loss Function:**")
             st.markdown("""
             The model enforces thermodynamic consistency via energy balance in its loss:
             ```
@@ -9804,7 +9480,7 @@ else:
             """)
             
             st.markdown("---")
-            st.markdown("**📡 Data Sources:**")
+            st.markdown("**Data Sources:**")
             
             if st.session_state.satellite_raw:
                 raw = st.session_state.satellite_raw
@@ -9819,23 +9495,22 @@ else:
                             col_idx = i % 3
                             with cols[col_idx]:
                                 clean_name = name.replace("(", "").replace(")", "").replace("Western US", "").strip()[:25]
-                                icon = "✓" if status == 'success' else "○"
-                                st.markdown(f"{icon} {clean_name}")
+                                st.markdown(f"{clean_name}: {'connected' if status == 'success' else 'no data'}")
             
             st.markdown("---")
-            st.caption("⚠️ This tool provides estimates and should not replace professional avalanche forecasts. Always check with local avalanche centers.")
+            st.caption("This tool provides estimates and should not replace professional avalanche forecasts. Always check with local avalanche centers.")
     
 # Sidebar - minimal and clean
 st.sidebar.markdown("### Settings")
 
 # Dark mode toggle
-dark_mode = st.sidebar.toggle("🌙 Dark Mode", value=st.session_state.dark_mode, key="dark_mode_toggle")
+dark_mode = st.sidebar.toggle("Dark Mode", value=st.session_state.dark_mode, key="dark_mode_toggle")
 if dark_mode != st.session_state.dark_mode:
     st.session_state.dark_mode = dark_mode
     st.rerun()
 
 # Unit preference toggle
-use_imperial = st.sidebar.toggle("🇺🇸 Imperial Units (°F, in, ft)", value=st.session_state.use_imperial, key="unit_toggle")
+use_imperial = st.sidebar.toggle("Imperial Units (°F, in, ft)", value=st.session_state.use_imperial, key="unit_toggle")
 if use_imperial != st.session_state.use_imperial:
     st.session_state.use_imperial = use_imperial
     st.rerun()
@@ -9845,7 +9520,7 @@ st.sidebar.markdown("---")
 # ============================================
 # PERSONAL RISK PROFILE SECTION
 # ============================================
-st.sidebar.markdown("### 👤 Your Risk Profile")
+st.sidebar.markdown("### Your Risk Profile")
 
 profile_expander = st.sidebar.expander("Configure your profile", expanded=False)
 
@@ -9888,7 +9563,7 @@ with profile_expander:
         key="profile_group_size"
     )
     if group_size == 1:
-        st.caption("⚠️ _Solo travel increases risk significantly_")
+        st.caption("_Warning: solo travel increases risk significantly_")
     
     # Risk Tolerance
     risk_options = ['Conservative', 'Moderate', 'Aggressive']
@@ -9909,11 +9584,11 @@ with profile_expander:
     st.markdown("**Safety Gear:**")
     col1, col2 = st.columns(2)
     with col1:
-        has_beacon = st.checkbox("🔊 Beacon", value=st.session_state.user_profile.get('has_beacon', True), key="profile_beacon")
-        has_shovel = st.checkbox("⛏️ Shovel", value=st.session_state.user_profile.get('has_shovel', True), key="profile_shovel")
+        has_beacon = st.checkbox("Beacon", value=st.session_state.user_profile.get('has_beacon', True), key="profile_beacon")
+        has_shovel = st.checkbox("Shovel", value=st.session_state.user_profile.get('has_shovel', True), key="profile_shovel")
     with col2:
-        has_probe = st.checkbox("📍 Probe", value=st.session_state.user_profile.get('has_probe', True), key="profile_probe")
-        has_airbag = st.checkbox("🎒 Airbag", value=st.session_state.user_profile.get('has_airbag', False), key="profile_airbag")
+        has_probe = st.checkbox("Probe", value=st.session_state.user_profile.get('has_probe', True), key="profile_probe")
+        has_airbag = st.checkbox("Airbag", value=st.session_state.user_profile.get('has_airbag', False), key="profile_airbag")
     
     # Calculate and show gear score
     temp_profile = {'has_beacon': has_beacon, 'has_shovel': has_shovel, 'has_probe': has_probe, 'has_airbag': has_airbag}
@@ -9937,7 +9612,7 @@ with profile_expander:
     """, unsafe_allow_html=True)
     
     # Save Profile Button
-    if st.button("💾 Save Profile", type="primary", use_container_width=True, key="save_profile_btn"):
+    if st.button("Save Profile", type="primary", use_container_width=True, key="save_profile_btn"):
         st.session_state.user_profile = {
             'experience_level': experience,
             'group_size': group_size,
@@ -9959,7 +9634,7 @@ if st.session_state.user_profile.get('profile_set'):
     st.sidebar.markdown(f"""
     <div style="background: #f0fdf4; border: 1px solid #86efac; border-radius: 8px; 
                 padding: 0.75rem; margin: 0.5rem 0; font-size: 0.85rem;">
-        <strong>✓ Profile Active</strong><br>
+        <strong>Profile Active</strong><br>
         {profile['experience_level']} · {profile['group_size']} {'person' if profile['group_size'] == 1 else 'people'} · Gear: {gear_score}%
     </div>
     """, unsafe_allow_html=True)
@@ -9967,7 +9642,7 @@ else:
     st.sidebar.markdown("""
     <div style="background: #fef3c7; border: 1px solid #fcd34d; border-radius: 8px; 
                 padding: 0.75rem; margin: 0.5rem 0; font-size: 0.85rem;">
-        <strong>⚠️ Profile Not Set</strong><br>
+        <strong>Profile Not Set</strong><br>
         Configure above for personalized advice
     </div>
     """, unsafe_allow_html=True)
@@ -9975,30 +9650,27 @@ else:
 st.sidebar.markdown("---")
 st.sidebar.markdown("### About")
 st.sidebar.markdown("""
-This tool uses an **OptimizedSafetyPINN** (Physics-Informed Neural Network) designed to maximize avalanche detection.
+This tool uses a physics-informed neural network for **wet-snow avalanches**. It does not cover dry slabs.
 
-**Model Architecture:**
-- **Attention Mechanism**: Learns which features matter most
-- **Deep Residual Network**: 256→256→128→128→64 with skip connections
-- **Dual Output**: Avalanche probability + physics prediction
-- **Safety Focus**: 90% weight on catching avalanches (high recall)
+**The network reads:**
+- Weather of the last 8 days (Open-Meteo, ECMWF)
+- Terrain (Copernicus elevation model)
+- Snow cover, brightness and surface temperature (MODIS)
+- Wet snow seen by radar (Sentinel-1)
 
-**KNN Imputation:**
-- Loads 4 training datasets (~50,000+ samples)
-- Fills missing satellite data using 5 nearest neighbors
-- Based on similar historical snow conditions
+**Trained on:**
+- EnviDat station records, 14 Swiss winters
 
 **Physics Loss (PINN):**
 - Energy balance equation in loss function
 - `Q_net = ISWR + ILWR - OLWR + Qs + Ql`
 - Ensures predictions respect thermodynamics
 
-**Data Sources:**
-- MODIS & VIIRS satellites
+**Other readings shown in the app:**
+- VIIRS and GOES satellites
 - ERA5 reanalysis (31km)
 - SNOTEL ground stations
 - SNODAS (1km US snow analysis)
-- Open-Meteo real-time weather
 """)
 
 st.sidebar.markdown("---")
@@ -10016,7 +9688,7 @@ def get_input_value(key, default=0.0, min_val=None, max_val=None):
     return value
 
 # Auto-assessment trigger (only for single point mode)
-if analysis_mode == "📍 Single Point":
+if analysis_mode == "Single Point":
     # Initialize run_assessment flag if not exists
     if 'run_assessment' not in st.session_state:
         st.session_state.run_assessment = False
@@ -10029,7 +9701,7 @@ if analysis_mode == "📍 Single Point":
         st.session_state.run_assessment = False
 
     if should_run_assessment:
-        # Fetch satellite data and run assessment - prominent loading UI
+        # Fetch data and run the assessment
         loading_container = st.container()
         with loading_container:
             loading_card = st.empty()
@@ -10037,7 +9709,6 @@ if analysis_mode == "📍 Single Point":
             <div style="background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%); 
                         border: 2px solid #3b82f6; border-radius: 12px; padding: 1.5rem; 
                         margin: 1rem 0; text-align: center;">
-                <div style="font-size: 2rem; margin-bottom: 0.5rem;">🛰️</div>
                 <div style="font-size: 1.1rem; font-weight: 600; color: #1e40af;">Fetching Satellite Data</div>
                 <div style="font-size: 0.85rem; color: #3b82f6; margin-top: 0.25rem;">Collecting real-time weather & snow data from multiple sources...</div>
                 <div style="font-size: 0.8rem; color: #6b7280; margin-top: 0.5rem;">Starting...</div>
@@ -10048,13 +9719,13 @@ if analysis_mode == "📍 Single Point":
         
         def update_progress(progress, text):
             progress_bar.progress(progress)
-            # Parse callback text: "🛰️ Fetching data... (X/Y) — ✅ Source Name"
+            # Parse callback text: "Fetching data... (X/Y): Source Name"
             pct = int(progress * 100)
             # Extract count and source name
             count_part = ""
             source_part = ""
-            if "—" in text:
-                parts = text.split("—", 1)
+            if "): " in text:
+                parts = text.split("): ", 1)
                 # Get (X/Y) from first part
                 import re
                 count_match = re.search(r'\((\d+/\d+)\)', parts[0])
@@ -10062,7 +9733,7 @@ if analysis_mode == "📍 Single Point":
                     count_part = count_match.group(1)
                 source_part = parts[1].strip()
             else:
-                source_part = text.replace("🛰️ ", "").replace("Fetching data... ", "")
+                source_part = text.replace("Fetching data... ", "")
             
             status_line = f"{source_part}  ({count_part})" if count_part else source_part
             status_text.text(status_line)
@@ -10071,10 +9742,9 @@ if analysis_mode == "📍 Single Point":
             <div style="background: linear-gradient(135deg, #eff6ff 0%, #dbeafe 100%); 
                         border: 2px solid #3b82f6; border-radius: 12px; padding: 1.5rem; 
                         margin: 1rem 0; text-align: center;">
-                <div style="font-size: 2rem; margin-bottom: 0.5rem;">🛰️</div>
                 <div style="font-size: 1.1rem; font-weight: 600; color: #1e40af;">Fetching Satellite Data</div>
                 <div style="font-size: 0.85rem; color: #3b82f6; margin-top: 0.25rem;">Collecting real-time weather & snow data from multiple sources...</div>
-                <div style="font-size: 0.8rem; color: #1e40af; margin-top: 0.5rem; font-weight: 500;">{pct}% complete ({count_part}) — {source_part}</div>
+                <div style="font-size: 0.8rem; color: #1e40af; margin-top: 0.5rem; font-weight: 500;">{pct}% complete ({count_part}): {source_part}</div>
             </div>
             """, unsafe_allow_html=True)
         
@@ -10082,6 +9752,8 @@ if analysis_mode == "📍 Single Point":
             lat = st.session_state.location['latitude']
             lon = st.session_state.location['longitude']
             
+            background = ThreadPoolExecutor(1)
+            satellite_job = background.submit(satellite_assessment, lat, lon)
             st.session_state.satellite_raw = fetch_all_satellite_data(lat, lon, update_progress)
             
             elevation = st.session_state.location.get('elevation', 1500)
@@ -10089,12 +9761,19 @@ if analysis_mode == "📍 Single Point":
                 st.session_state.satellite_raw, 
                 elevation
             )
+            
+            satellite = None
+            try:
+                satellite = satellite_job.result(timeout=90)
+            except Exception as e:
+                st.session_state.model_error = f"satellite network: {e}"
+            background.shutdown(wait=False)
         
         progress_bar.empty()
         status_text.empty()
         loading_container.empty()
         
-        # Prepare input data from satellite data (using NaN for missing values instead of 0)
+        # Model inputs (NaN for missing values)
         if st.session_state.env_data:
             for feature in features_for_input:
                 if feature in st.session_state.env_data and st.session_state.env_data[feature] is not None:
@@ -10102,180 +9781,26 @@ if analysis_mode == "📍 Single Point":
                 else:
                     st.session_state.inputs[feature] = np.nan  # Use NaN for missing, imputer will handle it
         
-        weights_path = str(MODELS_DIR / "model_reduced_weights.weights.h5")
-        config_path = str(MODELS_DIR / "model_reduced_config.json")
-        threshold_path = str(MODELS_DIR / "threshold_reduced.txt")
-        
         use_ml_model = False
+        optimal_threshold = 0.5
         
         try:
-            if not TF_AVAILABLE:
-                raise ImportError("TensorFlow not available")
+            if satellite:
+                avalanche_probability = satellite['days'][0]['probability']
+                optimal_threshold = load_satellite_model().threshold
+                st.session_state.knn_imputation_info = {}
+                score = satellite['days'][0]['score']
+            else:
+                # Same function as the 7-day forecast, so day 1 matches
+                prediction = predict_avalanche([st.session_state.inputs])
+                avalanche_probability = prediction['probabilities'][0]
+                optimal_threshold = prediction['threshold']
+                st.session_state.knn_imputation_info = prediction['imputation'][0]
+                score = avalanche_probability
             
-            # Check if model files exist
-            if all(os.path.exists(p) for p in [weights_path, config_path]):
-                
-                # Load model configuration
-                with open(config_path, 'r') as f:
-                    model_config = json.load(f)
-                
-                # Get feature names from config
-                feature_names = model_config.get('feature_names', features_for_input)
-                input_dim = model_config.get('input_dim', len(feature_names))
-                dropout_rate = model_config.get('dropout_rate', 0.25)
-                
-                # Get physics indices from config (used only in PINN physics loss)
-                phys_indices = model_config.get('phys_indices', {
-                    'ISWR': None, 'ILWR': None, 'OLWR': None, 'Qs': None, 'Ql': None
-                })
-                
-                # Create input data using the model's expected features
-                input_values = []
-                # The app works in metres of snow and mm of rain a day, the network learned cm and mm an hour
-                model_units = {'max_height': 100, 'max_height_1_diff': 100, 'max_height_2_diff': 100, 'max_height_3_diff': 100,
-                               'MS_Rain_daily': 1 / 24}
-                for f in feature_names:
-                    val = st.session_state.inputs.get(f)
-                    if val is None or (isinstance(val, float) and np.isnan(val)):
-                        input_values.append(np.nan)
-                    else:
-                        input_values.append(val * model_units.get(f, 1))
-                
-                input_data = pd.DataFrame([input_values], columns=feature_names)
-                
-                # Use the EXPORTED scaler and imputer from the notebook (ensures identical preprocessing)
-                scaler_path = str(MODELS_DIR / "scaler_reduced.joblib")
-                imputer_path = str(MODELS_DIR / "imputer_reduced.joblib")
-                
-                if os.path.exists(scaler_path) and os.path.exists(imputer_path):
-                    # Load the exact scaler and imputer from notebook training
-                    dataset_scaler = joblib.load(scaler_path)
-                    knn_imputer = joblib.load(imputer_path)
-                    available_features = feature_names
-                    
-                    print(f"✅ Loaded exported scaler and KNN imputer from notebook")
-                    
-                    # Ensure input_data has all required features in the right order
-                    input_aligned = pd.DataFrame(columns=available_features)
-                    for col in available_features:
-                        if col in input_data.columns:
-                            input_aligned[col] = input_data[col].values
-                        else:
-                            input_aligned[col] = np.nan
-                    
-                    # Convert to float (NaN stays as NaN)
-                    input_aligned = input_aligned.astype(float)
-                    
-                    # Track which features were provided vs need imputation
-                    provided_features = [col for col in input_data.columns if col in available_features and not pd.isna(input_data[col].values[0])]
-                    missing_features = [col for col in available_features if col not in provided_features]
-                    
-                    # CRITICAL: Match notebook's preprocessing exactly
-                    # Scale ONLY the provided features, leave NaN as NaN
-                    for col in provided_features:
-                        idx = available_features.index(col)
-                        mean = dataset_scaler.mean_[idx]
-                        scale = dataset_scaler.scale_[idx]
-                        input_aligned[col] = (input_aligned[col] - mean) / scale
-                    
-                    # Apply KNN imputation (fills NaN based on 5 nearest neighbors in training data)
-                    input_imputed = knn_imputer.transform(input_aligned.values)
-                    
-                    # The data is now fully scaled and imputed, ready for model
-                    input_scaled = input_imputed
-                    
-                    # Inverse transform to get imputed values in original scale for display
-                    input_imputed_original = dataset_scaler.inverse_transform(input_imputed)
-                    
-                    # Track which features were imputed vs from satellite data
-                    n_missing = len(missing_features)
-                    knn_imputed_values = {}
-                    original_values = {}
-                    for idx, col in enumerate(available_features):
-                        imputed_val = input_imputed_original[0][idx]
-                        if col in missing_features:
-                            knn_imputed_values[col] = imputed_val
-                        else:
-                            original_val = input_data[col].values[0] if col in input_data.columns else imputed_val
-                            original_values[col] = original_val
-                    
-                    st.session_state.knn_imputation_info = {
-                        'features_imputed': int(n_missing),
-                        'total_features': len(available_features),
-                        'features_from_satellite': len(provided_features),
-                        'knn_imputed_values': knn_imputed_values,
-                        'original_values': original_values,
-                        'feature_names': available_features
-                    }
-                    
-                else:
-                    # Fallback: try to load saved imputer/scaler if KNN from datasets failed
-                    scaler_path = str(MODELS_DIR / "scaler_reduced.joblib")
-                    imputer_path = str(MODELS_DIR / "imputer_reduced.joblib")
-                    
-                    if os.path.exists(scaler_path) and os.path.exists(imputer_path):
-                        scaler = joblib.load(scaler_path)
-                        imputer = joblib.load(imputer_path)
-                        input_imputed = imputer.transform(input_data)
-                        input_scaled = scaler.transform(input_imputed)
-                    else:
-                        raise ValueError("Could not load KNN imputer from datasets or saved files")
-                
-                # Create OptimizedSafetyPINN with saved configuration
-                model = OptimizedSafetyPINN(
-                    phys_idx=phys_indices,
-                    input_dim=len(available_features),
-                    focal_alpha=model_config.get('focal_alpha', 0.90),
-                    focal_gamma=model_config.get('focal_gamma', 3.0),
-                    f2_weight=model_config.get('f2_weight', 2.5),
-                    recall_weight=model_config.get('recall_weight', 1.0),
-                    dropout_rate=dropout_rate,
-                    beta=model_config.get('beta', 2.5),
-                    phys_warmup_epochs=model_config.get('phys_warmup_epochs', 15),
-                    max_phys_weight=model_config.get('max_phys_weight', 0.08),
-                    phys_data_weight=model_config.get('phys_data_weight', 0.05)
-                )
-                
-                # Build model by calling it once with dummy data
-                dummy_input = tf.zeros((1, input_scaled.shape[1]))
-                _ = model(dummy_input)
-                
-                # Load trained weights
-                model.load_weights(weights_path)
-                
-                # Load threshold
-                optimal_threshold = 0.5  # Default
-                if os.path.exists(threshold_path):
-                    with open(threshold_path, 'r') as f:
-                        content = f.read().strip()
-                        # Handle both single value and key=value formats
-                        if '=' in content:
-                            for line in content.split('\n'):
-                                if '=' in line:
-                                    key, val = line.strip().split('=')
-                                    if key.strip() == 'balanced' or key.strip() == 'default':
-                                        optimal_threshold = float(val)
-                                        break
-                        else:
-                            optimal_threshold = float(content)
-                
-                # Get prediction - OptimizedSafetyPINN returns (avalanche_pred, physics_pred)
-                # Physics is only used in the model's internal loss function, not for feature calculation
-                aval_pred, phys_pred = model(tf.constant(input_scaled, dtype=tf.float32), training=False)
-                avalanche_probability = float(aval_pred[0][0])
-                
-                # Model confidence = how far from 0.5 the prediction is
-                model_confidence = abs(avalanche_probability - 0.5) * 2
-                use_ml_model = True
-                
-                # Log KNN imputation info
-                if hasattr(st.session_state, 'knn_imputation_info'):
-                    st.session_state.model_info = {
-                        'type': 'OptimizedSafetyPINN',
-                        'knn_imputation': st.session_state.knn_imputation_info,
-                        'physics_in_loss': True,
-                        'physics_in_features': False  # Physics only in PINN loss, not feature calc
-                    }
+            # Model confidence = how far from 0.5 the network's score is
+            model_confidence = abs(score - 0.5) * 2
+            use_ml_model = True
         
         except Exception as e:
             st.session_state.model_error = str(e)  # Store error for debugging
@@ -10283,7 +9808,7 @@ if analysis_mode == "📍 Single Point":
         
         if not use_ml_model:
             # Using physics-based risk assessment (no ML model required)
-            # This is a valid assessment method based on snowpack science
+            # A valid method based on snowpack science
             
             risk_score = 0.3  # Base risk
             
@@ -10311,33 +9836,17 @@ if analysis_mode == "📍 Single Point":
                 risk_score += 0.1
             
             avalanche_probability = min(max(risk_score, 0.0), 1.0)
-            # For physics-based, confidence based on how extreme the indicators are
+            # Confidence from how extreme the indicators are
             model_confidence = abs(avalanche_probability - 0.5) * 2
             # Use default thresholds for physics-based model
             optimal_threshold = 0.5  # Default for non-ML model
         
         # Check if there's no snow
         snow_depth = st.session_state.inputs.get('max_height', 0)
-        if snow_depth is None or snow_depth <= 0:
-            risk_level = "NONE"
-            risk_class = "risk-none"
-            risk_message = "No snow cover detected"
+        risk_level, risk_class, risk_message = classify_risk(avalanche_probability, snow_depth, optimal_threshold)
+        if risk_level == "NONE":
             avalanche_probability = 0.0  # 0% only for NONE (no snow)
             model_confidence = 1.0  # Very confident there's no risk without snow
-        elif avalanche_probability >= optimal_threshold:
-            # Probability at or above threshold = avalanche predicted = HIGH risk
-            risk_level = "HIGH"
-            risk_class = "risk-high"
-            risk_message = "Dangerous conditions likely"
-        elif avalanche_probability >= optimal_threshold * 0.7:
-            # Probability within 70-100% of threshold = MODERATE risk
-            risk_level = "MODERATE"
-            risk_class = "risk-medium"
-            risk_message = "Exercise caution"
-        else:
-            risk_level = "LOW"
-            risk_class = "risk-low"
-            risk_message = "Conditions appear stable"
         
         # Store assessment results in session state for persistence
         st.session_state.assessment_results = {
@@ -10351,7 +9860,13 @@ if analysis_mode == "📍 Single Point":
             'snow_depth': st.session_state.inputs.get('max_height', 0),
             'radiation': st.session_state.inputs.get('ISWR_daily', 0),
             'location': st.session_state.location.copy(),
-            'assessed_at': datetime.now().isoformat()
+            'assessed_at': datetime.now().isoformat(),
+            # What the 7-day forecast needs from this assessment
+            'used_model': use_ml_model,
+            'satellite': satellite,
+            'threshold': optimal_threshold,
+            'model_inputs': {f: st.session_state.inputs.get(f) for f in features_for_input},
+            'data_sources': list(st.session_state.data_sources or []),
         }
         
         # Fetch and store wind loading data
@@ -10386,12 +9901,9 @@ st.markdown("---")
 with st.expander("Data sources and methodology"):
     st.markdown("""
     **Machine Learning Model:**
-    OptimizedSafetyPINN - A Physics-Informed Neural Network trained on 50,000+ snow profiles
-    from Swiss and US mountain stations. Optimized for high recall (catching all avalanches).
-    
-    **KNN Imputation:**
-    Missing satellite data is filled using K-Nearest Neighbors (k=5) from 4 training datasets.
-    This finds the 5 most similar historical conditions and uses their values.
+    A physics-informed neural network for wet-snow avalanche days, trained on 11,362 EnviDat station records
+    from 14 Swiss winters, with Open-Meteo weather, terrain, and MODIS and Sentinel-1 satellite pictures.
+    Dry slab avalanches are not covered.
     
     **Physics Integration:**
     The model enforces energy balance physics in its loss function:
